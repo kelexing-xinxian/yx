@@ -1,0 +1,71 @@
+/* 讯飞星火 T2 硬件助手 - 自定义主题 */
+
+:root {
+    --primary: #1a6fd4;
+    --primary-dark: #0d4a8f;
+    --accent: #ff6b35;
+    --bg-soft: #f0f4f8;
+    --card-bg: #ffffff;
+    --text-main: #1e293b;
+    --text-muted: #64748b;
+    --border: #e2e8f0;
+    --success: #10b981;
+    --shadow: 0 4px 24px rgba(26, 111, 212, 0.08);
+}
+
+.gradio-container {
+    max-width: 1280px !important;
+    margin: 0 auto !important;
+    font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif !important;
+}
+
+.app-header {
+    background: linear-gradient(135deg, var(--primary) 0%, var(--primary-dark) 100%);
+    color: white;
+    padding: 28px 32px;
+    border-radius: 16px;
+    margin-bottom: 20px;
+    box-shadow: var(--shadow);
+}
+
+.app-header h1 { margin: 0 0 8px 0; font-size: 1.75rem; font-weight: 700; }
+.app-header p { margin: 0; opacity: 0.9; font-size: 0.95rem; }
+
+.app-badge {
+    display: inline-block;
+    background: rgba(255,255,255,0.2);
+    padding: 4px 12px;
+    border-radius: 20px;
+    font-size: 0.8rem;
+    margin-top: 12px;
+    margin-right: 8px;
+}
+
+.status-ready { color: var(--success) !important; }
+.status-wait { color: var(--accent) !important; }
+
+.source-item {
+    background: var(--bg-soft);
+    border-left: 3px solid var(--primary);
+    padding: 10px 12px;
+    margin-bottom: 8px;
+    border-radius: 0 8px 8px 0;
+    font-size: 0.85rem;
+}
+
+.source-score { color: var(--primary); font-weight: 600; font-size: 0.75rem; }
+.source-heading { color: var(--text-main); font-weight: 500; margin: 4px 0; }
+.source-content { color: var(--text-muted); line-height: 1.5; }
+
+.stat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.stat-item { background: var(--bg-soft); padding: 12px; border-radius: 8px; text-align: center; }
+.stat-num { font-size: 1.5rem; font-weight: 700; color: var(--primary); }
+.stat-label { font-size: 0.75rem; color: var(--text-muted); }
+
+.app-footer {
+    text-align: center;
+    color: var(--text-muted);
+    font-size: 0.8rem;
+    margin-top: 24px;
+    padding: 16px;
+}
