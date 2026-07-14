@@ -1,0 +1,10 @@
+requests>=2.31.0
+python-dotenv>=1.0.0
+pymilvus>=2.4.0
+milvus-lite>=2.4.0
+modelscope>=1.11.0
+FlagEmbedding>=1.2.0
+torch>=2.0.0
+transformers>=4.36.0
+langchain-text-splitters>=0.2.0
+gradio>=4.0.0
