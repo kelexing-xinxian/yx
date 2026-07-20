@@ -1,6 +1,8 @@
 .env
 data/milvus.db
 data/memory/
+report/*.json
+!report/.gitkeep
 __pycache__/
 *.py[cod]
 *$py.class

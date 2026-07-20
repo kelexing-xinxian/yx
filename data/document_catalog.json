@@ -1,0 +1,95 @@
+{
+  "version": 1,
+  "documents": {
+    "T2_manual": {
+      "document_id": "T2_manual",
+      "category": "智能办公本",
+      "product_line": "T2 系列",
+      "model": "T2",
+      "doc_type": "使用手册",
+      "brand": "科大讯飞",
+      "tags": [
+        "办公本",
+        "T2"
+      ],
+      "chunk_count": 173
+    },
+    "test_device_txt": {
+      "document_id": "test_device_txt",
+      "category": "测试数据",
+      "product_line": "测试设备",
+      "model": "test",
+      "doc_type": "测试文档",
+      "brand": "其他",
+      "tags": [
+        "测试"
+      ],
+      "chunk_count": 2
+    },
+    "科大讯飞智能办公本Air3_产品说明书": {
+      "document_id": "科大讯飞智能办公本Air3_产品说明书",
+      "category": "智能办公本",
+      "product_line": "Air3 系列",
+      "model": "Air3",
+      "doc_type": "产品说明书",
+      "brand": "科大讯飞",
+      "tags": [
+        "办公本",
+        "Air3"
+      ],
+      "chunk_count": 12
+    },
+    "科大讯飞智能办公本Air3_使用手册": {
+      "document_id": "科大讯飞智能办公本Air3_使用手册",
+      "category": "智能办公本",
+      "product_line": "Air3 系列",
+      "model": "Air3",
+      "doc_type": "使用手册",
+      "brand": "科大讯飞",
+      "tags": [
+        "办公本",
+        "Air3"
+      ],
+      "chunk_count": 67
+    },
+    "科大讯飞智能办公本Air3_用户评价报告": {
+      "document_id": "科大讯飞智能办公本Air3_用户评价报告",
+      "category": "智能办公本",
+      "product_line": "Air3 系列",
+      "model": "Air3",
+      "doc_type": "用户评价",
+      "brand": "科大讯飞",
+      "tags": [
+        "办公本",
+        "Air3"
+      ],
+      "chunk_count": 28
+    },
+    "科大讯飞智能办公本_X5_Pro_官方完整产品说明": {
+      "document_id": "科大讯飞智能办公本_X5_Pro_官方完整产品说明",
+      "category": "智能办公本",
+      "product_line": "X5 Pro 系列",
+      "model": "X5 Pro",
+      "doc_type": "产品说明",
+      "brand": "科大讯飞",
+      "tags": [
+        "办公本",
+        "X5 Pro"
+      ],
+      "chunk_count": 7
+    },
+    "科大讯飞蓝牙耳机Air2_用户评价汇总": {
+      "document_id": "科大讯飞蓝牙耳机Air2_用户评价汇总",
+      "category": "蓝牙耳机",
+      "product_line": "Air2 系列",
+      "model": "Air2",
+      "doc_type": "用户评价",
+      "brand": "科大讯飞",
+      "tags": [
+        "耳机",
+        "Air2"
+      ],
+      "chunk_count": 21
+    }
+  }
+}
