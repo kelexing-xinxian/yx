@@ -21,3 +21,9 @@ data/raw/*
 *.zip
 .DS_Store
 Thumbs.db
+node_modules/
+playwright-report/
+test-results/
+debug.log
+.pytest_cache/
+*.log

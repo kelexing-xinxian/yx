@@ -6,10 +6,10 @@ Optimized: dark mode, keyboard shortcuts, health check, batch upload, enhanced U
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sys
 import time
-import traceback
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -17,9 +17,22 @@ from typing import Any
 PROJECT_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from config.settings import EXCLUDE_TEST_DOCS_DEFAULT, GRADIO_SERVER_PORT, RAG_TOP_K, SEARCH_PAGE_SIZE, ensure_dirs, AGENT_DEFAULT_PARADIGM, AGENT_ENABLE_WEB  # noqa: E402
+from config.settings import (  # noqa: E402
+    AGENT_CHAT_STRATEGY,
+    AGENT_CHAT_TOP_K,
+    AGENT_DEFAULT_PARADIGM,
+    AGENT_ENABLE_WEB,
+    EXCLUDE_TEST_DOCS_DEFAULT,
+    GRADIO_SERVER_PORT,
+    GRADIO_SHARE,
+    RAG_TOP_K,
+    SEARCH_PAGE_SIZE,
+    ensure_dirs,
+)
 
 ensure_dirs()
+
+logger = logging.getLogger(__name__)
 
 import gradio as gr  # noqa: E402
 
@@ -32,7 +45,7 @@ from src.assistant.paradigms import PARADIGM_LABELS  # noqa: E402
 from src.llm.deepseek_client import DeepSeekClient  # noqa: E402
 from src.storage.document_catalog import DocumentCatalog  # noqa: E402
 from src.storage.mysql_store import MySQLStore  # noqa: E402
-from src.vector_store.milvus_store import MilvusStore  # noqa: E402
+from src.services.cache_manager import invalidate_caches  # noqa: E402
 
 retriever = RAGRetriever()
 pipeline = IngestPipeline(store=retriever.store)
@@ -52,7 +65,7 @@ CHAT_EXAMPLES = [
 def _get_assistant() -> HardwareAssistant:
     global _assistant
     if _assistant is None:
-        _assistant = HardwareAssistant()
+        _assistant = HardwareAssistant(retriever=retriever, catalog=catalog)
     return _assistant
 
 CSS_PATH = PROJECT_ROOT / "frontend" / "theme.css"
@@ -72,7 +85,7 @@ _JS_HEAD = r"""
 ;(function() {
   var key = 'rag_theme';
   var verKey = 'rag_theme_ver';
-  var currentVer = 'v10-instrument';
+  var currentVer = 'v10-search-doc';
   if (localStorage.getItem(verKey) !== currentVer) {
     localStorage.setItem(key, 'light');
     localStorage.setItem(verKey, currentVer);
@@ -164,6 +177,8 @@ _JS_HEAD = r"""
     box.value = query;
     box.dispatchEvent(new Event('input', { bubbles: true }));
     box.focus();
+    var searchBtn = document.querySelector('button#search-btn');
+    if (searchBtn) setTimeout(function() { searchBtn.click(); }, 120);
   });
 
   function initRipple() {
@@ -184,7 +199,7 @@ _JS_HEAD = r"""
 
   function transformCitePills(root) {
     var scope = root || document;
-    scope.querySelectorAll('.typewriter-chat .message.bot, .typewriter-chat .message.assistant, .typewriter-chat [data-testid="bot"]').forEach(function(msg) {
+    scope.querySelectorAll('.agent-chatbot .message.bot, .agent-chatbot .message.assistant, .agent-chatbot [data-testid="bot"]').forEach(function(msg) {
       var el = msg.querySelector('.prose, .markdown, .message-content') || msg;
       if (!el || el.dataset.citesDone) return;
       var text = el.textContent || '';
@@ -202,10 +217,23 @@ _JS_HEAD = r"""
     var ref = pill.getAttribute('data-ref');
     var target = document.getElementById('ref-' + ref);
     if (target) {
-      target.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      var panel = target.closest('.cite-panel-v2, .cite-list');
+      if (panel) panel.scrollTop = Math.max(0, target.offsetTop - panel.offsetTop - 8);
+      document.querySelectorAll('.cite-card-v2.highlight').forEach(function(el) {
+        el.classList.remove('highlight');
+      });
       target.classList.add('highlight');
-      setTimeout(function() { target.classList.remove('highlight'); }, 1200);
+      target.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      setTimeout(function() { target.classList.remove('highlight'); }, 2200);
     }
+  });
+
+  document.addEventListener('keydown', function(e) {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    var pill = e.target.closest('.cite-pill');
+    if (!pill) return;
+    e.preventDefault();
+    pill.click();
   });
 
   function initSearchLoading() {
@@ -238,7 +266,6 @@ _JS_HEAD = r"""
 
   function initSearchUX() {
     initSegmentControl();
-    initTypewriter();
     initRipple();
     initSearchLoading();
     initUploadDropzone();
@@ -276,8 +303,22 @@ def _escape_html(text: str) -> str:
     )
 
 
-def _section(title: str) -> str:
-    return f'<div class="section-title">{title}</div>'
+def _section(title: str, *, subtitle: str = "") -> str:
+    sub = f'<div class="section-subtitle">{_escape_html(subtitle)}</div>' if subtitle else ""
+    return f'<div class="section-head"><div class="section-title">{title}</div>{sub}</div>'
+
+
+def _search_help_html() -> str:
+    return (
+        '<div class="help-panel">'
+        '<div class="help-item"><span class="help-num">1</span>'
+        "<div><strong>上传文档</strong><p>支持 PDF、Word、PPT、Excel、图片、HTML、Markdown、TXT</p></div></div>"
+        '<div class="help-item"><span class="help-num">2</span>'
+        "<div><strong>检索策略</strong><p>自动路由、标准向量、HyDE、查询重写、多查询扩展</p></div></div>"
+        '<div class="help-item"><span class="help-num">3</span>'
+        "<div><strong>重排与快捷键</strong><p>启用重排可融合初排与精排分数；<code>Ctrl+Enter</code> 快速检索</p></div></div>"
+        "</div>"
+    )
 
 
 def _empty_state(title: str, desc: str = "", *, thinking: bool = False) -> str:
@@ -328,8 +369,18 @@ def _format_agent_trace_html(
     trace: list[dict],
     plan: list[dict] | None = None,
     reflection: str = "",
+    *,
+    loading: bool = False,
 ) -> str:
     """Render tool-call trace / plan / reflection for the agent side panel."""
+    if loading:
+        return (
+            '<div class="agent-trace-panel trace-loading">'
+            '<div class="thinking-dots"><span></span><span></span><span></span></div>'
+            '<div class="trace-paradigm">正在检索知识库并生成回答…</div>'
+            "</div>"
+        )
+
     parts = [
         '<div class="agent-trace-panel">',
         f'<div class="trace-paradigm">范式：{_escape_html(paradigm_label or "—")}</div>',
@@ -628,7 +679,7 @@ def _build_stats_html() -> str:
     )
     if not docs:
         return cards + _empty_state("暂无文档", "上传说明书后将自动归类展示")
-    return cards + catalog.format_sections_html()
+    return cards + f'<div class="catalog-scroll">{catalog.format_sections_html()}</div>'
 
 
 def _category_choices() -> list[str]:
@@ -668,8 +719,15 @@ def _default_doc_filter_value() -> list[str]:
 
 def _gauge_card(label: str, value: str | int, pulse: str | None = None) -> str:
     pulse_html = f'<span class="gauge-pulse {pulse}"></span>' if pulse else ""
+    state = ""
+    if pulse == "ok":
+        state = " gauge-ok"
+    elif pulse == "warn":
+        state = " gauge-warn"
+    elif value in ("异常", "未连接"):
+        state = " gauge-warn"
     return (
-        f'<div class="gauge-card">'
+        f'<div class="gauge-card{state}">'
         f"{pulse_html}"
         f'<div class="gauge-body">'
         f'<div class="gauge-value">{value}</div>'
@@ -680,8 +738,7 @@ def _gauge_card(label: str, value: str | int, pulse: str | None = None) -> str:
 
 def _build_health_html() -> str:
     """Build health check panel with gauge cards and retrieval telemetry."""
-    store = MilvusStore()
-    h = store.health_check()
+    h = retriever.store.health_check()
     status_badge = "正常" if h["status"] == "ok" else "异常"
     telem = retriever.get_telemetry_summary()
     cache = retriever.get_cache_stats()
@@ -695,35 +752,62 @@ def _build_health_html() -> str:
         latency_display = "N/A"
 
     mysql_gauge = ""
+    mysql_note = ""
     if MySQLStore.is_enabled():
-        try:
-            mysql_h = MySQLStore().health_check()
-            mysql_ok = mysql_h["status"] == "ok"
-            mysql_gauge = _gauge_card("MySQL", "正常" if mysql_ok else "异常", "ok" if mysql_ok else "warn")
-        except Exception:
-            mysql_gauge = _gauge_card("MySQL", "未连接", "warn")
+        mysql_h = MySQLStore().health_check()
+        mysql_status = mysql_h.get("status", "error")
+        if mysql_status == "ok":
+            doc_cnt = mysql_h.get("document_count", 0)
+            mysql_gauge = _gauge_card("MySQL", "正常", "ok")
+            mysql_note = (
+                f'<div class="health-note ok">已连接 {mysql_h.get("host")}:{mysql_h.get("port")} · '
+                f'库 `{mysql_h.get("database")}` · {doc_cnt} 篇文档</div>'
+            )
+        elif mysql_status == "warn":
+            mysql_gauge = _gauge_card("MySQL", "待初始化", "warn")
+            mysql_note = f'<div class="health-note warn">{_escape_html(mysql_h.get("error", ""))}</div>'
+        else:
+            mysql_gauge = _gauge_card("MySQL", "异常", "warn")
+            mysql_note = f'<div class="health-note warn">{_escape_html(mysql_h.get("error", "连接失败"))}</div>'
+    else:
+        mysql_note = '<div class="health-note muted">MySQL 未启用（.env 中配置 MYSQL_PASSWORD 后重启）</div>'
 
     infra_row = (
-        f'<div class="stat-grid-pro" style="grid-template-columns:repeat(auto-fit,minmax(120px,1fr))">'
+        f'<div class="stat-grid-pro health-grid">'
         f'{_gauge_card("Milvus", status_badge, "ok" if h["status"] == "ok" else "warn")}'
         f'{_gauge_card("连接延迟", latency_display, latency_pulse)}'
         f'{_gauge_card("向量实体", h.get("entity_count", 0))}'
         f"{mysql_gauge}"
         f"</div>"
+        f"{mysql_note}"
     )
 
     avg_ms = telem.get("avg_latency_ms", 0)
     cache_rate = cache.get("hit_rate_pct", 0)
 
+    drift_note = ""
+    if MySQLStore.is_enabled() and h.get("status") == "ok":
+        try:
+            mysql_h = MySQLStore().health_check()
+            milvus_docs = len(retriever.list_documents())
+            mysql_docs = int(mysql_h.get("document_count", 0))
+            if mysql_h.get("status") == "ok" and milvus_docs != mysql_docs:
+                drift_note = (
+                    f'<div class="health-note warn">数据同步提示：Milvus {milvus_docs} 篇 vs '
+                    f"MySQL {mysql_docs} 篇，可运行 sync_mysql.py 同步</div>"
+                )
+        except Exception:
+            pass
+
     metrics_row = (
-        f'<div class="stat-grid-pro" style="margin-top:12px;grid-template-columns:repeat(auto-fit,minmax(120px,1fr))">'
+        f'<div class="stat-grid-pro health-grid metrics-grid">'
         f'{_gauge_card("检索次数", telem.get("total_queries", 0))}'
         f'{_gauge_card("平均耗时", str(avg_ms) + "ms")}'
         f'{_gauge_card("缓存命中", str(cache_rate) + "%")}'
         f'{_gauge_card("缓存条目", cache.get("entries", 0))}'
         f"</div>"
     )
-    return infra_row + metrics_row
+    return infra_row + drift_note + metrics_row
 
 
 def _build_doc_table_html() -> str:
@@ -740,18 +824,23 @@ def _build_doc_table_html() -> str:
         chunks = doc.get("chunk_count", 0)
         meta = catalog.get(doc_id)
         cat = (meta or {}).get("category", "其他")
+        dtype = (meta or {}).get("doc_type", "—")
         rows.append(
             f"<tr>"
-            f'<td><strong>{_escape_html(doc_id)}</strong></td>'
-            f'<td><span class="doc-chip">{_escape_html(cat)}</span></td>'
-            f'<td><span class="doc-chip">{chunks} 片段</span></td>'
-            f'<td style="color:var(--text-muted);font-size:0.72rem">—</td>'
+            f'<td class="doc-name"><strong>{_escape_html(doc_id)}</strong></td>'
+            f'<td><span class="doc-chip doc-chip-cat">{_escape_html(cat)}</span></td>'
+            f'<td><span class="doc-chip doc-chip-type">{_escape_html(dtype)}</span></td>'
+            f'<td class="doc-chunks"><span class="doc-chip doc-chip-count">{chunks} 片段</span></td>'
             f"</tr>"
         )
     return (
-        '<table class="doc-table"><tbody>'
+        '<div class="doc-table-wrap">'
+        '<table class="doc-table">'
+        "<thead><tr>"
+        "<th>文档</th><th>分类</th><th>类型</th><th>片段</th>"
+        "</tr></thead><tbody>"
         + "".join(rows)
-        + "</tbody></table>"
+        + "</tbody></table></div>"
     )
 
 
@@ -764,8 +853,9 @@ def _doc_filter_update() -> gr.update:
     return gr.update(choices=choices, value=_default_doc_filter_value())
 
 
-def _after_doc_change() -> tuple[gr.update, gr.update, gr.update, str, str, str, str, gr.update, str, str]:
+def _after_doc_change() -> tuple[gr.update, gr.update, gr.update, str, str, str, gr.update, str, str]:
     """Refresh all document-related panels after upload/delete."""
+    invalidate_caches(_assistant)
     choices = _document_choices()
     filter_upd = gr.update(choices=choices, value=_default_doc_filter_value())
     stats = _build_stats_html()
@@ -776,13 +866,16 @@ def _after_doc_change() -> tuple[gr.update, gr.update, gr.update, str, str, str,
         filter_upd,
         _dropdown_update(),
         stats,
-        stats,
         health,
         _format_sources_html([]),
         cat_upd,
         _build_doc_tree_html(),
         _build_doc_table_html(),
     )
+
+
+def refresh_health() -> str:
+    return _build_health_html()
 
 
 def refresh_all() -> tuple:
@@ -829,10 +922,11 @@ def upload_document(file_obj, custom_doc_id: str, progress=gr.Progress()) -> tup
     except (MinerUError, FileNotFoundError, ValueError) as e:
         return (f"入库失败：{e}", *_after_doc_change())
     except Exception as e:
-        return (f"未知错误：{e}\n{traceback.format_exc()}", *_after_doc_change())
+        logger.exception("Upload failed: %s", e)
+        return (f"入库失败：系统错误，请稍后重试。（{type(e).__name__}）", *_after_doc_change())
 
 
-def delete_document(doc_id: str) -> tuple[str, gr.update, gr.update, str, str, str, str, gr.update]:
+def delete_document(doc_id: str) -> tuple[str, gr.update, gr.update, str, str, str, gr.update, str, str]:
     if not doc_id:
         return ("请选择要删除的文档。", *_after_doc_change())
 
@@ -850,25 +944,58 @@ def delete_document(doc_id: str) -> tuple[str, gr.update, gr.update, str, str, s
     return (msg, *refreshed)
 
 
-def _format_chat_sources_html(sources: list[dict]) -> str:
+def _format_chat_sources_html(
+    sources: list[dict],
+    *,
+    thinking: bool = False,
+    query: str = "",
+) -> str:
     if not sources:
-        return _empty_state("引用来源", "回答后将在此展示引用片段与角标")
-    parts = ['<div class="cite-panel">']
-    for i, s in enumerate(sources, 1):
-        doc_id = s.get("document_id") or "未知"
-        heading = s.get("heading") or "未知章节"
-        content = (s.get("content") or "")[:160]
-        parts.append(
-            f'<div class="cite-card" id="ref-{i}">'
-            f'<div class="cite-doc-icon">{_DOC_ICON_SVG}</div>'
-            f'<div class="cite-body">'
-            f"{_relevance_bar_html(s, thin=True)}"
-            f'<div class="cite-meta">{_escape_html(doc_id)}</div>'
-            f'<div class="cite-heading">{_escape_html(heading)}</div>'
-            f'<div class="cite-content">{_escape_html(content)}...</div>'
-            f"</div></div>"
+        return _empty_state(
+            "正在检索…" if thinking else "引用来源",
+            "匹配知识库片段中" if thinking else "回答后将在此展示引用片段，点击角标可定位",
+            thinking=thinking,
         )
-    parts.append("</div>")
+
+    parts = [
+        '<div class="cite-panel-v2">',
+        '<div class="cite-panel-head">',
+        f'<span class="cite-count-badge">{len(sources)} 条引用</span>',
+        '<span class="cite-panel-hint">点击回答中的角标定位片段</span>',
+        "</div>",
+        '<div class="cite-list">',
+    ]
+    for i, s in enumerate(sources, 1):
+        doc_id = s.get("document_id") or "未知文档"
+        heading = s.get("heading") or "未知章节"
+        full = (s.get("full_content") or s.get("content") or "").strip()
+        preview = full[:300]
+        hl_preview = _highlight_keywords(preview, query)
+        hl_heading = _highlight_keywords(heading, query)
+        suffix = "…" if len(full) > 300 else ""
+        parts.append(
+            f'<div class="cite-card-v2 result-highlight-card" id="ref-{i}" data-ref="{i}">'
+            f'<div class="result-card-top">'
+            f'<div class="result-meta">'
+            f'<span class="cite-ref-badge">{i}</span>'
+            f'<span class="result-doc">{_escape_html(doc_id)}</span>'
+            f"</div>"
+            f"{_score_ring_html(s)}"
+            f"</div>"
+            f"{_relevance_bar_html(s, thin=True)}"
+            f'<div class="cite-heading">{hl_heading}</div>'
+            f'<div class="cite-snippet">{hl_preview}{suffix}</div>'
+        )
+        if len(full) > 300:
+            parts.append(
+                f'<details class="cite-expand">'
+                f'<summary>展开完整片段（{len(full)} 字）</summary>'
+                f'<pre class="cite-full">{_escape_html(full)}</pre>'
+                f"</details>"
+            )
+        parts.append("</div>")
+
+    parts.append("</div></div>")
     return "".join(parts)
 
 
@@ -881,17 +1008,23 @@ def chat_with_assistant(
     rerank: bool,
     selected_docs: list[str],
     exclude_test: bool,
-    paradigm: str = "react",
+    paradigm: str = "auto",
     enable_web: bool = True,
-) -> tuple[list, str, str, str]:
+):
     empty_trace = _format_agent_trace_html(PARADIGM_LABELS.get(paradigm, paradigm), [])
     if not message.strip():
-        return (
+        yield (
             history,
             _format_chat_sources_html([]),
             _agent_status_html(DeepSeekClient.is_configured()),
             empty_trace,
         )
+        return
+
+    loading_status = _agent_status_html(DeepSeekClient.is_configured(), "检索中…")
+    loading_trace = _format_agent_trace_html("", [], loading=True)
+    loading_sources = _format_chat_sources_html([], thinking=True)
+    yield history, loading_sources, loading_status, loading_trace
 
     doc_ids = _doc_ids_for_category(
         category,
@@ -899,7 +1032,17 @@ def chat_with_assistant(
         exclude_test=exclude_test,
     )
     assistant = _get_assistant()
-    result = assistant.ask(
+    start = time.time()
+    user_turn = {"role": "user", "content": message.strip()}
+    history_with_user = history + [user_turn]
+
+    sources_html = loading_sources
+    trace_html = loading_trace
+    status_html = loading_status
+    partial_answer = ""
+    final_result: dict[str, Any] | None = None
+
+    for event in assistant.ask_stream(
         message.strip(),
         top_k=int(top_k),
         category=category,
@@ -908,17 +1051,53 @@ def chat_with_assistant(
         rerank=rerank,
         paradigm=paradigm,
         enable_web=enable_web,
-    )
+    ):
+        kind = event.get("event")
+        if kind == "retrieval":
+            sources_html = _format_chat_sources_html(
+                event.get("sources") or [],
+                query=message.strip(),
+            )
+            trace_html = _format_agent_trace_html(
+                event.get("paradigm_label") or paradigm,
+                event.get("trace") or [],
+            )
+            retrieval_ms = float(event.get("retrieval_ms") or 0)
+            status_html = _agent_status_html(
+                DeepSeekClient.is_configured(),
+                f"检索 {retrieval_ms:.0f}ms · 生成中…",
+            )
+            yield history_with_user, sources_html, status_html, trace_html
+        elif kind == "status":
+            status_html = _agent_status_html(
+                DeepSeekClient.is_configured(),
+                event.get("message") or "处理中…",
+            )
+            yield history_with_user, sources_html, status_html, trace_html
+        elif kind == "token":
+            partial_answer += event.get("text") or ""
+            streaming_history = history_with_user + [{"role": "assistant", "content": partial_answer}]
+            yield streaming_history, sources_html, status_html, trace_html
+        elif kind == "done":
+            final_result = event.get("result") or {}
 
-    sources = result["sources"]
+    elapsed = time.time() - start
+    result = final_result or {
+        "answer": partial_answer or "未能生成回答，请重试。",
+        "sources": [],
+        "trace": [],
+        "paradigm_label": paradigm,
+        "paradigm": paradigm,
+        "plan": [],
+        "reflection": "",
+    }
+
+    sources = result.get("sources") or []
     citation = "".join(f" [{i}]" for i in range(1, len(sources) + 1))
-    answer = result["answer"] + (citation if sources else "")
+    answer = (result.get("answer") or partial_answer) + (citation if sources else "")
 
-    history = history + [
-        {"role": "user", "content": message.strip()},
-        {"role": "assistant", "content": answer},
-    ]
-    extras = []
+    final_history = history_with_user + [{"role": "assistant", "content": answer}]
+    extras = [f"{elapsed:.1f}s"]
     if category != "全部":
         extras.append(f"范围：{category}")
     extras.append(result.get("paradigm_label") or paradigm)
@@ -928,14 +1107,17 @@ def chat_with_assistant(
         extras.append("联网关")
     if any(t.get("tool") == "web_search" for t in result.get("trace") or []):
         extras.append("已联网检索")
-    status = _agent_status_html(DeepSeekClient.is_configured(), " · ".join(extras))
+    if result.get("paradigm") == "fallback":
+        extras.append("已降级")
+    status_html = _agent_status_html(DeepSeekClient.is_configured(), " · ".join(extras))
     trace_html = _format_agent_trace_html(
         result.get("paradigm_label") or paradigm,
         result.get("trace") or [],
         plan=result.get("plan") or [],
         reflection=result.get("reflection") or "",
     )
-    return history, _format_chat_sources_html(sources), status, trace_html
+    sources_html = _format_chat_sources_html(sources, query=message.strip())
+    yield final_history, gr.update(value=sources_html), status_html, trace_html
 
 
 def clear_chat_session() -> tuple[list, str, str, str]:
@@ -1218,7 +1400,7 @@ def build_ui() -> gr.Blocks:
                         chatbot = gr.Chatbot(
                             value=[],
                             height=460,
-                            elem_classes=["agent-chatbot", "typewriter-chat"],
+                            elem_classes=["agent-chatbot"],
                             feedback_options=None,
                             placeholder="从下方示例开始，或直接输入产品使用问题…",
                             show_label=False,
@@ -1254,11 +1436,14 @@ def build_ui() -> gr.Blocks:
                         gr.HTML(_section("智能体范式"))
                         agent_paradigm = gr.Dropdown(
                             choices=[
+                                ("智能路由（快速 RAG / Agent）", "auto"),
                                 ("ReAct（推理+行动）", "react"),
                                 ("Plan-and-Solve（先规划再执行）", "plan_solve"),
                                 ("Reflection（生成+反思优化）", "reflection"),
                             ],
-                            value=AGENT_DEFAULT_PARADIGM if AGENT_DEFAULT_PARADIGM in ("react", "plan_solve", "reflection") else "react",
+                            value=AGENT_DEFAULT_PARADIGM
+                            if AGENT_DEFAULT_PARADIGM in ("auto", "react", "plan_solve", "reflection")
+                            else "auto",
                             label="范式",
                             container=True,
                         )
@@ -1275,44 +1460,48 @@ def build_ui() -> gr.Blocks:
                                     ("查询重写", "rewrite"),
                                     ("多查询扩展", "multi_query"),
                                 ],
-                                value="auto",
+                                value=AGENT_CHAT_STRATEGY
+                                if AGENT_CHAT_STRATEGY in ("auto", "standard", "hyde", "rewrite", "multi_query")
+                                else "standard",
                                 label="检索策略",
                             )
-                            agent_top_k = gr.Slider(1, 10, value=5, step=1, label="返回条数")
-                            agent_rerank = gr.Checkbox(label="启用重排", value=True)
+                            agent_top_k = gr.Slider(1, 10, value=AGENT_CHAT_TOP_K, step=1, label="返回条数")
+                            agent_rerank = gr.Checkbox(label="启用重排", value=False)
+                        gr.HTML(_section("引用片段"))
+                        chat_sources_panel = gr.HTML(
+                            _format_chat_sources_html([]),
+                            elem_classes=["cite-sources-wrap"],
+                        )
                         gr.HTML(_section("执行轨迹"))
                         agent_trace_panel = gr.HTML(_format_agent_trace_html("—", []))
-                        gr.HTML(_section("引用片段"))
-                        chat_sources_panel = gr.HTML(_format_chat_sources_html([]))
 
             # ====== Tab 2: Search ======
             with gr.TabItem("语义检索"):
                 with gr.Row(equal_height=False, elem_classes=["search-layout-row"]):
-                    # Left: stats + history + favorites (30%)
                     with gr.Column(scale=3, min_width=280, elem_classes=["search-layout-left"]):
-                        with gr.Column(elem_classes=["section-card"]):
-                            gr.HTML(_section("知识库概览"))
+                        with gr.Column(elem_classes=["section-card", "search-sidebar-card"]):
+                            gr.HTML(_section("知识库概览", subtitle="文档与向量统计"))
                             stats_panel = gr.HTML(_build_stats_html())
                             refresh_btn = gr.Button("刷新状态", size="sm", variant="secondary")
 
-                        with gr.Column(elem_classes=["section-card"]):
+                        with gr.Column(elem_classes=["section-card", "search-sidebar-card"]):
                             gr.HTML(_section("搜索历史"))
                             history_panel = gr.HTML(_format_history_html([]))
                             gr.Markdown('<p class="shortcut-hint">点击历史记录可快速填充</p>')
 
-                        with gr.Column(elem_classes=["section-card"]):
+                        with gr.Column(elem_classes=["section-card", "search-sidebar-card"]):
                             gr.HTML(_section("收藏查询"))
                             favorites_panel = gr.HTML(_format_favorites_html([]))
 
-                    # Main: search + results + sources (70%)
                     with gr.Column(scale=7, min_width=480, elem_classes=["search-layout-main"]):
                         with gr.Row(equal_height=False):
                             with gr.Column(scale=2, min_width=400):
                                 with gr.Column(elem_classes=["section-card", "search-panel"]):
                                     gr.HTML(
-                                        '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:var(--space-sm)">'
-                                        '<span class="section-title" style="margin:0">语义检索</span>'
-                                        '<span class="input-shortcut-badge" style="position:static;opacity:0.6">Ctrl+Enter</span>'
+                                        '<div class="search-page-head">'
+                                        '<div><div class="search-page-title">语义检索</div>'
+                                        '<div class="search-page-sub">BGE 向量 · 策略路由 · 可选重排</div></div>'
+                                        '<span class="input-shortcut-badge">Ctrl+Enter</span>'
                                         '</div>'
                                     )
 
@@ -1383,12 +1572,12 @@ def build_ui() -> gr.Blocks:
                                             export_btn = gr.Button("导出结果", size="sm", variant="secondary")
 
                                     gr.HTML(
-                                        '<div class="results-loading">'
+                                        '<div class="results-loading" aria-hidden="true">'
                                         '<div class="thinking-dots"><span></span><span></span><span></span></div>'
-                                        '<span>思考中…</span></div>'
+                                        '<span>检索中…</span></div>'
                                     )
 
-                                with gr.Column(elem_classes=["section-card"]):
+                                with gr.Column(elem_classes=["section-card", "search-results-card"]):
                                     gr.HTML(_section("检索结果"))
                                     search_result = gr.HTML()
                                     with gr.Row(elem_classes=["pagination-row"]):
@@ -1396,73 +1585,69 @@ def build_ui() -> gr.Blocks:
                                         page_info = gr.Markdown("暂无结果", elem_classes=["page-info"])
                                         next_page_btn = gr.Button("下一页", size="sm", variant="secondary")
 
-                                gr.Examples(
-                                    examples=[[q] for q in SEARCH_EXAMPLES],
-                                    inputs=search_input,
-                                    label="示例查询",
-                                )
+                                with gr.Column(elem_classes=["search-examples-wrap"]):
+                                    gr.Examples(
+                                        examples=[[q] for q in SEARCH_EXAMPLES],
+                                        inputs=search_input,
+                                        label="示例查询",
+                                    )
 
-                            with gr.Column(scale=1, min_width=260):
+                            with gr.Column(scale=1, min_width=260, elem_classes=["search-side-rail"]):
                                 with gr.Column(elem_classes=["section-card"]):
-                                    gr.HTML(_section("匹配片段"))
+                                    gr.HTML(_section("匹配片段", subtitle="右侧预览检索命中"))
                                     sources_panel = gr.HTML(_format_sources_html([]))
 
                                 with gr.Column(elem_classes=["section-card"]):
                                     gr.HTML(_section("使用说明"))
-                                    gr.Markdown(
-                                        """
-                                        1. **上传文档**：支持 PDF、Word、PPT、Excel、图片、HTML、Markdown、TXT
-                                        2. **选择策略**：
-                                           - **自动**：智能路由选择最优策略
-                                           - **标准向量检索**：直接 BGE 向量搜索
-                                           - **假设文档 / 查询重写 / 多查询扩展**：高级召回策略
-                                        3. **启用重排**：融合初排与精排分数
-                                        4. **快捷键**：`Ctrl + Enter` 快速检索
-                                        """
-                                    )
+                                    gr.HTML(_search_help_html())
 
             # ====== Tab 3: Document Management ======
             with gr.TabItem("文档管理"):
+                gr.HTML(
+                    '<div class="doc-mgmt-head">'
+                    '<div class="doc-mgmt-title">文档管理</div>'
+                    '<div class="doc-mgmt-sub">上传入库 · 删除维护 · 健康监控</div>'
+                    '</div>'
+                )
                 with gr.Row(equal_height=False, elem_classes=["doc-mgmt-row"]):
-                    with gr.Column(scale=1, min_width=320, elem_classes=["section-card"]):
-                        gr.HTML(_section("上传文档"))
+                    with gr.Column(scale=1, min_width=300, elem_classes=["section-card", "doc-mgmt-upload"]):
+                        gr.HTML(_section("上传文档", subtitle="MinerU 解析后写入 Milvus"))
                         doc_upload = gr.File(
                             label="拖拽或点击上传",
                             file_types=gradio_file_types(),
                             type="filepath",
                             elem_classes=["upload-dropzone"],
                         )
-                        gr.Markdown(f"<p class=\"shortcut-hint\">支持格式：{format_hint()}</p>")
+                        gr.Markdown(f'<p class="shortcut-hint">支持格式：{format_hint()}</p>')
                         custom_doc_id = gr.Textbox(
                             label="自定义文档 ID（可选）",
                             placeholder="留空则使用文件名",
                         )
-                        upload_btn = gr.Button("开始入库", variant="primary")
-                        upload_log = gr.Textbox(label="入库日志", lines=5, interactive=False)
+                        upload_btn = gr.Button("开始入库", variant="primary", elem_classes=["doc-primary-btn"])
+                        upload_log = gr.Textbox(label="入库日志", lines=5, interactive=False, elem_classes=["log-box"])
 
-                    with gr.Column(scale=1, min_width=320, elem_classes=["section-card"]):
-                        gr.HTML(_section("删除文档"))
+                    with gr.Column(scale=1, min_width=280, elem_classes=["section-card", "doc-mgmt-delete"]):
+                        gr.HTML(_section("删除文档", subtitle="从向量库移除所选文档"))
                         delete_dropdown = gr.Dropdown(
                             label="选择文档",
                             choices=initial_choices,
                             value=initial_choices[0] if initial_choices else None,
                             allow_custom_value=False,
                         )
-                        with gr.Row():
+                        with gr.Row(elem_classes=["doc-danger-row"]):
                             delete_btn = gr.Button("删除所选", variant="stop", size="sm", scale=2)
                             delete_all_btn = gr.Button("清空全部", variant="stop", size="sm", scale=1)
-                        delete_log = gr.Textbox(label="操作结果", lines=2, interactive=False)
+                        delete_log = gr.Textbox(label="操作结果", lines=3, interactive=False, elem_classes=["log-box"])
 
-                    with gr.Column(scale=1, min_width=320):
+                    with gr.Column(scale=1, min_width=320, elem_classes=["doc-mgmt-aside"]):
                         with gr.Column(elem_classes=["section-card"]):
                             gr.HTML(_section("文档列表"))
                             doc_table_panel = gr.HTML(_build_doc_table_html())
                         with gr.Column(elem_classes=["section-card"]):
-                            gr.HTML(_section("系统健康"))
+                            with gr.Row(elem_classes=["health-head-row"]):
+                                gr.HTML(_section("系统健康", subtitle="Milvus · MySQL · 检索遥测"))
+                                doc_health_refresh_btn = gr.Button("刷新", size="sm", variant="secondary")
                             health_panel = gr.HTML(_build_health_html())
-                        with gr.Column(elem_classes=["section-card"]):
-                            gr.HTML(_section("知识库状态"))
-                            stats_panel2 = gr.HTML(_build_stats_html())
 
         # ========== Footer ==========
         gr.HTML(
@@ -1484,7 +1669,6 @@ def build_ui() -> gr.Blocks:
             agent_doc_filter,
             delete_dropdown,
             stats_panel,
-            stats_panel2,
             health_panel,
             sources_panel,
             global_category,
@@ -1493,6 +1677,7 @@ def build_ui() -> gr.Blocks:
         ]
 
         refresh_btn.click(refresh_all, outputs=doc_refresh_outputs)
+        doc_health_refresh_btn.click(refresh_health, outputs=[health_panel])
 
         upload_btn.click(
             upload_document,
@@ -1579,10 +1764,11 @@ def build_ui() -> gr.Blocks:
         chat_outputs = [chatbot, chat_sources_panel, chat_status, agent_trace_panel]
 
         def _submit_chat(msg, hist, cat, strat, tk, rr, docs, ex_test, paradigm, enable_web):
-            new_hist, sources, status, trace = chat_with_assistant(
-                msg, hist, cat, strat, tk, rr, docs, ex_test, paradigm, enable_web
-            )
-            return new_hist, sources, status, trace, ""
+            for i, batch in enumerate(
+                chat_with_assistant(msg, hist, cat, strat, tk, rr, docs, ex_test, paradigm, enable_web)
+            ):
+                inp = "" if i == 0 else gr.update()
+                yield (*batch, inp)
 
         chat_send_btn.click(
             _submit_chat,
@@ -1607,12 +1793,19 @@ if __name__ == "__main__":
             pass
 
     demo = build_ui()
+    try:
+        retriever.store.count()
+        _ = retriever.embedder
+        _get_assistant().prewarm()
+        logger.info("Startup prewarm completed")
+    except Exception as exc:
+        logger.warning("Startup prewarm skipped: %s", exc)
     for port in range(GRADIO_SERVER_PORT, GRADIO_SERVER_PORT + 5):
         try:
             demo.launch(
                 server_name="0.0.0.0",
                 server_port=port,
-                share=False,
+                share=GRADIO_SHARE,
                 show_error=True,
                 css=CUSTOM_CSS,
                 theme=gr.themes.Base(

@@ -36,17 +36,17 @@ class QueryRouter:
         if char_len <= 6 and not has_question:
             return RouteDecision("standard", "短关键词，标准向量检索", 0.88)
 
-        if any(w in q for w in _TROUBLE_WORDS):
+        if any(w in q for w in _TROUBLE_WORDS) and char_len >= 8:
             return RouteDecision("multi_query", "故障排查，多查询 RRF 扩展", 0.84)
 
         if _HOWTO_PATTERN.search(q):
-            return RouteDecision("rewrite", "操作类问题，查询重写", 0.86)
+            return RouteDecision("standard", "操作类问题，标准检索（低延迟）", 0.86)
 
-        if char_len > 45 or q.count("，") + q.count(",") >= 2:
+        if char_len > 60 or q.count("，") + q.count(",") >= 3:
             return RouteDecision("multi_query", "复杂多子句，RRF 融合", 0.8)
 
         if char_len <= 14 and _VAGUE_PATTERN.search(q):
-            return RouteDecision("hyde", "模糊概述类，HyDE 假设文档", 0.78)
+            return RouteDecision("standard", "概述类问题，标准检索（低延迟）", 0.78)
 
         if char_len <= 10 and not has_question:
             return RouteDecision("standard", "简短查询，标准检索", 0.82)

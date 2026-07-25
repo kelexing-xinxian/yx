@@ -1,0 +1,24 @@
+{
+  "name": "sxxm",
+  "version": "1.0.0",
+  "description": "硬件 RAG 知识库 + LangChain 智能体 Web 平台",
+  "main": "playwright.config.js",
+  "directories": {
+    "test": "tests"
+  },
+  "scripts": {
+    "test": "playwright test",
+    "test:ui": "playwright test --ui"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git@gitee.com:xinxi--the-radiant-essence/xunfei-hardware-assistant.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "devDependencies": {
+    "@playwright/test": "^1.61.1"
+  }
+}

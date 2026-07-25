@@ -119,25 +119,57 @@ class MySQLStore:
         return USE_MYSQL
 
     def health_check(self) -> dict[str, Any]:
-        """Check MySQL connection health."""
+        """Check MySQL connection and database accessibility."""
+        if not self.is_enabled():
+            return {
+                "status": "disabled",
+                "host": self.host,
+                "port": self.port,
+                "database": self.database,
+                "error": "未配置 MYSQL_PASSWORD 或 USE_MYSQL=false",
+            }
         try:
-            with self._connection(with_db=False) as conn:
+            with self._connection(with_db=True) as conn:
                 with conn.cursor() as cur:
                     cur.execute("SELECT 1 AS ping")
-                    row = cur.fetchone()
+                    cur.fetchone()
+                    try:
+                        cur.execute("SELECT COUNT(*) AS cnt FROM documents")
+                        row = cur.fetchone() or {"cnt": 0}
+                        doc_count = int(row.get("cnt", 0))
+                    except Exception:
+                        doc_count = None
             return {
                 "status": "ok",
                 "host": self.host,
                 "port": self.port,
                 "database": self.database,
+                "document_count": doc_count if doc_count is not None else 0,
             }
         except Exception as e:
+            err = str(e)
+            # Server reachable but schema missing — try ping without DB
+            if "Unknown database" in err or "1049" in err:
+                try:
+                    with self._connection(with_db=False) as conn:
+                        with conn.cursor() as cur:
+                            cur.execute("SELECT 1 AS ping")
+                            cur.fetchone()
+                    return {
+                        "status": "warn",
+                        "host": self.host,
+                        "port": self.port,
+                        "database": self.database,
+                        "error": f"数据库 `{self.database}` 未初始化，请运行 setup_mysql.py",
+                    }
+                except Exception as inner:
+                    err = str(inner)
             return {
                 "status": "error",
                 "host": self.host,
                 "port": self.port,
                 "database": self.database,
-                "error": str(e),
+                "error": err,
             }
 
     @contextmanager

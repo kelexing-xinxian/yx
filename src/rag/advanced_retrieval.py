@@ -307,9 +307,9 @@ def multi_query_retrieve(
     variants = _generate_query_variants(query)
     all_results: list[list[dict[str, Any]]] = []
 
-    for variant in variants:
-        query_vec = embedder.encode_queries([variant])[0].tolist()
-        results = store.search(query_vec, top_k=top_k * 2, document_ids=document_ids)
+    query_vecs = embedder.encode_queries(variants)
+    for variant, query_vec in zip(variants, query_vecs):
+        results = store.search(query_vec.tolist(), top_k=top_k * 2, document_ids=document_ids)
         all_results.append(results)
 
     merged = _reciprocal_rank_fusion(all_results, k=60, top_k=top_k)

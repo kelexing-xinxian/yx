@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from langchain_openai import ChatOpenAI
 
-from config.settings import DEEPSEEK_API_KEY, DEEPSEEK_API_URL, DEEPSEEK_MODEL
+from config.settings import AGENT_REQUEST_TIMEOUT, DEEPSEEK_API_KEY, DEEPSEEK_API_URL, DEEPSEEK_MODEL
 
 
 def _openai_compatible_base_url(api_url: str) -> str:
@@ -28,4 +28,6 @@ def get_chat_llm(*, temperature: float = 0.0, model: str | None = None) -> ChatO
         temperature=temperature,
         api_key=DEEPSEEK_API_KEY,
         base_url=_openai_compatible_base_url(DEEPSEEK_API_URL),
+        timeout=AGENT_REQUEST_TIMEOUT,
+        max_retries=2,
     )

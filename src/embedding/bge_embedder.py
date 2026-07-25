@@ -7,7 +7,16 @@ from pathlib import Path
 
 import numpy as np
 
-from config.settings import BGE_BATCH_SIZE, BGE_DIM, BGE_MODEL_DIR, BGE_MODEL_ID, BGE_USE_FP16
+from collections import OrderedDict
+
+from config.settings import (
+    BGE_BATCH_SIZE,
+    BGE_DIM,
+    BGE_MODEL_DIR,
+    BGE_MODEL_ID,
+    BGE_QUERY_CACHE_SIZE,
+    BGE_USE_FP16,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +38,8 @@ class BGEEmbedder:
         self.batch_size = batch_size or BGE_BATCH_SIZE
         self.use_fp16 = use_fp16 if use_fp16 is not None else BGE_USE_FP16
         self._model = None
+        self._query_cache: OrderedDict[str, np.ndarray] = OrderedDict()
+        self._query_cache_max = max(BGE_QUERY_CACHE_SIZE, 1)
 
     def _ensure_model_downloaded(self) -> Path:
         """Download model from ModelScope if not present locally."""
@@ -81,14 +92,46 @@ class BGEEmbedder:
         embeddings = model.encode(texts, batch_size=self.batch_size)
         return np.array(embeddings, dtype=np.float32)
 
+    def _cache_query_vector(self, query: str, vector: np.ndarray) -> None:
+        key = query.strip()
+        if not key:
+            return
+        self._query_cache[key] = vector
+        self._query_cache.move_to_end(key)
+        while len(self._query_cache) > self._query_cache_max:
+            self._query_cache.popitem(last=False)
+
     def encode_queries(self, queries: list[str]) -> np.ndarray:
         """Encode search queries (with BGE retrieval instruction)."""
         if not queries:
             return np.array([])
 
+        cached_rows: list[tuple[int, np.ndarray]] = []
+        to_encode: list[tuple[int, str]] = []
+        for idx, query in enumerate(queries):
+            key = query.strip()
+            hit = self._query_cache.get(key) if key else None
+            if hit is not None:
+                self._query_cache.move_to_end(key)
+                cached_rows.append((idx, hit))
+            else:
+                to_encode.append((idx, query))
+
+        if not to_encode:
+            return np.vstack([vector for _, vector in sorted(cached_rows, key=lambda x: x[0])])
+
         model = self._load_model()
-        embeddings = model.encode_queries(queries, batch_size=self.batch_size)
-        return np.array(embeddings, dtype=np.float32)
+        fresh = model.encode_queries(
+            [query for _, query in to_encode],
+            batch_size=self.batch_size,
+        )
+        fresh = np.array(fresh, dtype=np.float32)
+        for (idx, query), vector in zip(to_encode, fresh):
+            self._cache_query_vector(query, vector)
+            cached_rows.append((idx, vector))
+
+        ordered = [vector for _, vector in sorted(cached_rows, key=lambda x: x[0])]
+        return np.vstack(ordered)
 
     @property
     def dimension(self) -> int:

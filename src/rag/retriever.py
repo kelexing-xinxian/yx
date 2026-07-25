@@ -119,25 +119,27 @@ class RAGRetriever:
         strategy: str,
         retrieval_k: int,
         document_ids: list[str] | None,
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        extra: dict[str, Any] = {}
         if strategy == "standard":
             query_vec = self.embedder.encode_queries([query])[0].tolist()
-            return self.store.search(query_vec, top_k=retrieval_k, document_ids=document_ids)
+            return self.store.search(query_vec, top_k=retrieval_k, document_ids=document_ids), extra
 
         if strategy == "hyde":
             return hyde_retrieve(
                 query, self.embedder, self.store, top_k=retrieval_k, document_ids=document_ids,
-            )
+            ), extra
 
         if strategy == "rewrite":
             rewritten = rewrite_query(query)
+            extra["rewritten_query"] = rewritten
             query_vec = self.embedder.encode_queries([rewritten])[0].tolist()
-            return self.store.search(query_vec, top_k=retrieval_k, document_ids=document_ids)
+            return self.store.search(query_vec, top_k=retrieval_k, document_ids=document_ids), extra
 
         if strategy == "multi_query":
             return multi_query_retrieve(
                 query, self.embedder, self.store, top_k=retrieval_k, document_ids=document_ids,
-            )
+            ), extra
 
         raise ValueError(f"Unknown strategy: {strategy}")
 
@@ -197,7 +199,7 @@ class RAGRetriever:
             effective_strategy = "standard"
 
         retrieval_k = self._retrieval_top_k(top_k, rerank)
-        results = self._execute_strategy(query, effective_strategy, retrieval_k, document_ids)
+        results, strategy_extra = self._execute_strategy(query, effective_strategy, retrieval_k, document_ids)
 
         rerank_meta: dict[str, Any] = {}
         if rerank and results:
@@ -241,8 +243,8 @@ class RAGRetriever:
                 f"自动 → {strategy_labels.get(effective_strategy, effective_strategy)}"
             )
 
-        if effective_strategy == "rewrite":
-            metadata["rewritten_query"] = rewrite_query(query)
+        if effective_strategy == "rewrite" and strategy_extra.get("rewritten_query"):
+            metadata["rewritten_query"] = strategy_extra["rewritten_query"]
 
         if rerank and self._last_rerank_meta:
             metadata["rerank"] = self._last_rerank_meta
@@ -312,6 +314,10 @@ class RAGRetriever:
         )
         context = self.build_context(chunks)
         return context, chunks
+
+    @staticmethod
+    def clear_retrieval_cache() -> None:
+        _strategy_cache.clear()
 
     @staticmethod
     def get_cache_stats() -> dict[str, Any]:

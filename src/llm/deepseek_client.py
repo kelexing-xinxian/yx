@@ -8,6 +8,7 @@ from typing import Any, Iterator
 import requests
 
 from config.settings import (
+    AGENT_REQUEST_TIMEOUT,
     DEEPSEEK_API_KEY,
     DEEPSEEK_API_URL,
     DEEPSEEK_MODEL,
@@ -69,7 +70,7 @@ class DeepSeekClient:
             self.api_url,
             headers=self._headers,
             json=payload,
-            timeout=120,
+            timeout=AGENT_REQUEST_TIMEOUT,
         )
         response.raise_for_status()
         body = response.json()
@@ -106,7 +107,7 @@ class DeepSeekClient:
             self.api_url,
             headers=self._headers,
             json=payload,
-            timeout=120,
+            timeout=AGENT_REQUEST_TIMEOUT,
             stream=True,
         ) as response:
             response.raise_for_status()

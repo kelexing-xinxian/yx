@@ -19,6 +19,7 @@ BGE_MODEL_ID = os.getenv("BGE_MODEL_ID", "BAAI/bge-large-zh-v1.5")
 BGE_MODEL_DIR = Path(os.getenv("BGE_MODEL_DIR", str(BASE_DIR / "models" / "bge-large-zh-v1.5")))
 BGE_BATCH_SIZE = int(os.getenv("BGE_BATCH_SIZE", "32"))
 BGE_USE_FP16 = os.getenv("BGE_USE_FP16", "true").lower() == "true"
+BGE_QUERY_CACHE_SIZE = int(os.getenv("BGE_QUERY_CACHE_SIZE", "256"))
 BGE_DIM = 1024
 
 # Milvus
@@ -56,7 +57,7 @@ MINERU_POLL_TIMEOUT = int(os.getenv("MINERU_POLL_TIMEOUT", "600"))
 # Assistant / Web UI
 RAG_TOP_K = int(os.getenv("RAG_TOP_K", "5"))
 SEARCH_PAGE_SIZE = int(os.getenv("SEARCH_PAGE_SIZE", "5"))
-RERANK_CANDIDATE_MULTIPLIER = int(os.getenv("RERANK_CANDIDATE_MULTIPLIER", "4"))
+RERANK_CANDIDATE_MULTIPLIER = int(os.getenv("RERANK_CANDIDATE_MULTIPLIER", "2"))
 RERANK_POOL_MAX = int(os.getenv("RERANK_POOL_MAX", "30"))
 RERANK_SCORE_ALPHA = float(os.getenv("RERANK_SCORE_ALPHA", "0.7"))
 RERANK_MIN_SCORE = float(os.getenv("RERANK_MIN_SCORE", "0.35"))
@@ -69,8 +70,17 @@ GRADIO_DARK_MODE = os.getenv("GRADIO_DARK_MODE", "auto").lower()  # "auto" | "li
 GRADIO_SHARE = os.getenv("GRADIO_SHARE", "false").lower() == "true"
 
 # LangChain agent
-AGENT_DEFAULT_PARADIGM = os.getenv("AGENT_DEFAULT_PARADIGM", "react").strip().lower()
+AGENT_DEFAULT_PARADIGM = os.getenv("AGENT_DEFAULT_PARADIGM", "auto").strip().lower()
 AGENT_ENABLE_WEB = os.getenv("AGENT_ENABLE_WEB", "true").lower() == "true"
+AGENT_FAST_SCORE_THRESHOLD = float(os.getenv("AGENT_FAST_SCORE_THRESHOLD", "0.45"))
+AGENT_FAST_STRONG_THRESHOLD = float(os.getenv("AGENT_FAST_STRONG_THRESHOLD", "0.55"))
+AGENT_KB_SUFFICIENT_THRESHOLD = float(os.getenv("AGENT_KB_SUFFICIENT_THRESHOLD", "0.40"))
+AGENT_HYBRID_WEB_ENABLED = os.getenv("AGENT_HYBRID_WEB_ENABLED", "true").lower() == "true"
+AGENT_REQUEST_TIMEOUT = int(os.getenv("AGENT_REQUEST_TIMEOUT", "90"))
+AGENT_CHAT_MAX_TOKENS = int(os.getenv("AGENT_CHAT_MAX_TOKENS", "1024"))
+AGENT_WEB_SEARCH_TIMEOUT = int(os.getenv("AGENT_WEB_SEARCH_TIMEOUT", "8"))
+AGENT_CHAT_TOP_K = int(os.getenv("AGENT_CHAT_TOP_K", "3"))
+AGENT_CHAT_STRATEGY = os.getenv("AGENT_CHAT_STRATEGY", "standard").strip().lower()
 
 # MySQL — original data persistence
 MYSQL_HOST = os.getenv("MYSQL_HOST", "localhost")

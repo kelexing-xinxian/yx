@@ -18,9 +18,11 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 logger = logging.getLogger(__name__)
 
 PARADIGM_LABELS = {
+    "auto": "智能路由（快速 RAG / Agent）",
     "react": "ReAct（推理+行动）",
     "plan_solve": "Plan-and-Solve（先规划再执行）",
     "reflection": "Reflection（生成+反思优化）",
+    "fallback": "降级 RAG",
 }
 
 SYSTEM_BASE = """你是科大讯飞硬件产品智能体，专门解答智能办公本、蓝牙耳机等硬件产品的使用问题。
@@ -32,7 +34,7 @@ SYSTEM_BASE = """你是科大讯飞硬件产品智能体，专门解答智能办
 - calculator：数学计算
 
 回答要求：
-1. 优先基于知识库；资料不足时再联网补充，并注明来源类型
+1. 优先 search_knowledge_base；若知识库未覆盖用户所问产品或问题，必须调用 web_search 联网补充，不要只回复「资料中没有」
 2. 不要编造说明书中不存在的操作步骤
 3. 使用简洁友好的中文，步骤清晰，必要时用编号列表
 4. 涉及充电、密码、恢复出厂等安全操作时提醒注意事项
@@ -108,14 +110,28 @@ def run_react(
     question: str,
     *,
     history: list[dict[str, str]] | None = None,
-    recursion_limit: int = 12,
+    recursion_limit: int = 5,
+    prefetched_kb: str | None = None,
 ) -> dict[str, Any]:
     """ReAct: Thought → Action → Observation loop via LangChain create_agent."""
+    prefetch_hint = ""
+    if prefetched_kb and prefetched_kb.strip():
+        preview = prefetched_kb.strip()
+        if len(preview) > 1800:
+            preview = preview[:1800] + "…"
+        prefetch_hint = (
+            "\n\n已预检索知识库，请优先基于以下资料作答；"
+            "除非明显不足，否则不要再次调用 search_knowledge_base：\n"
+            f"{preview}"
+        )
+
     agent = create_agent(
         llm,
         tools,
         system_prompt=SYSTEM_BASE
-        + "\n\n请按 ReAct 方式工作：先思考需要哪些信息，再选择工具获取，观察结果后决定是否继续，最后给出完整回答。",
+        + prefetch_hint
+        + "\n\n请按 ReAct 方式工作：先思考需要哪些信息，再选择工具获取，观察结果后决定是否继续，最后给出完整回答。"
+        + "\n重要：search_knowledge_base 对同一问题最多调用 1 次；已有足够资料后直接作答，不要重复检索。",
     )
 
     messages: list = []
@@ -434,13 +450,16 @@ def run_paradigm(
     question: str,
     *,
     history: list[dict[str, str]] | None = None,
+    prefetched_kb: str | None = None,
 ) -> dict[str, Any]:
     """Dispatch to the selected agent paradigm."""
-    key = (paradigm or "react").strip().lower().replace("-", "_")
+    key = (paradigm or "auto").strip().lower().replace("-", "_")
     if key in ("plan_and_solve", "plan-and-solve", "plansolve"):
         key = "plan_solve"
+    if key == "auto":
+        key = "react"
     if key == "plan_solve":
         return run_plan_and_solve(llm, tools, question, history=history)
     if key == "reflection":
         return run_reflection(llm, tools, question, history=history)
-    return run_react(llm, tools, question, history=history)
+    return run_react(llm, tools, question, history=history, prefetched_kb=prefetched_kb)

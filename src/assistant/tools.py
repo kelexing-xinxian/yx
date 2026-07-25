@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import datetime
 import logging
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from typing import Any, Callable
 
+from config.settings import AGENT_WEB_SEARCH_TIMEOUT
 from langchain_core.tools import StructuredTool, tool
 
 logger = logging.getLogger(__name__)
 
 
-def _run_duckduckgo_search(query: str) -> str:
+def _run_duckduckgo_search(query: str, *, timeout: int | None = None) -> str:
     """Web search with multiple backends and graceful fallback.
 
     Uses duckduckgo_search.DDGS directly (same spirit as Codes tutorial's
@@ -21,44 +23,56 @@ def _run_duckduckgo_search(query: str) -> str:
     if not query:
         return "请提供有效的搜索关键词。"
 
-    errors: list[str] = []
+    limit = timeout if timeout is not None else AGENT_WEB_SEARCH_TIMEOUT
 
-    # Preferred: official DDGS client
-    try:
-        from duckduckgo_search import DDGS
+    def _search() -> str:
+        errors: list[str] = []
 
-        with DDGS() as ddgs:
-            results = list(ddgs.text(query, max_results=5))
-        if results:
-            lines = []
-            for i, item in enumerate(results, 1):
-                title = item.get("title") or ""
-                body = item.get("body") or item.get("snippet") or ""
-                href = item.get("href") or item.get("link") or ""
-                lines.append(f"{i}. {title}\n   {body}\n   来源: {href}")
-            return "联网搜索结果：\n" + "\n".join(lines)
-        errors.append("DDGS 返回空结果")
-    except Exception as exc:
-        errors.append(f"DDGS: {exc}")
-        logger.warning("DDGS search failed: %s", exc)
+        try:
+            from duckduckgo_search import DDGS
 
-    # Fallback: LangChain community wrapper
-    try:
-        from langchain_community.tools import DuckDuckGoSearchRun
+            with DDGS() as ddgs:
+                results = list(ddgs.text(query, max_results=5))
+            if results:
+                lines = []
+                for i, item in enumerate(results, 1):
+                    title = item.get("title") or ""
+                    body = item.get("body") or item.get("snippet") or ""
+                    href = item.get("href") or item.get("link") or ""
+                    lines.append(f"{i}. {title}\n   {body}\n   来源: {href}")
+                return "联网搜索结果：\n" + "\n".join(lines)
+            errors.append("DDGS 返回空结果")
+        except Exception as exc:
+            errors.append(f"DDGS: {exc}")
+            logger.warning("DDGS search failed: %s", exc)
 
-        text = DuckDuckGoSearchRun().invoke(query)
-        if text and str(text).strip():
-            return f"联网搜索结果：\n{text}"
-        errors.append("LangChain DuckDuckGo 返回空结果")
-    except Exception as exc:
-        errors.append(f"LangChain DDG: {exc}")
-        logger.warning("LangChain DuckDuckGo search failed: %s", exc)
+        try:
+            from langchain_community.tools import DuckDuckGoSearchRun
 
-    detail = "；".join(errors) if errors else "未知原因"
-    return (
-        f"联网搜索暂时不可用（{detail}）。"
-        "请优先使用知识库检索结果回答，或提示用户稍后再试。"
-    )
+            text = DuckDuckGoSearchRun().invoke(query)
+            if text and str(text).strip():
+                return f"联网搜索结果：\n{text}"
+            errors.append("LangChain DuckDuckGo 返回空结果")
+        except Exception as exc:
+            errors.append(f"LangChain DDG: {exc}")
+            logger.warning("LangChain DuckDuckGo search failed: %s", exc)
+
+        detail = "；".join(errors) if errors else "未知原因"
+        return (
+            f"联网搜索暂时不可用（{detail}）。"
+            "请优先使用知识库检索结果回答，或提示用户稍后再试。"
+        )
+
+    if limit <= 0:
+        return _search()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(_search)
+        try:
+            return future.result(timeout=limit)
+        except FuturesTimeoutError:
+            logger.warning("Web search timed out after %ss for: %s", limit, query[:80])
+            return f"联网搜索超时（>{limit}s），请优先基于知识库内容回答。"
 
 
 def get_web_search_tool() -> StructuredTool:
