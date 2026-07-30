@@ -27,3 +27,7 @@ test-results/
 debug.log
 .pytest_cache/
 *.log
+service.err
+data/media/
+video-studio/dist/
+video-studio/out/

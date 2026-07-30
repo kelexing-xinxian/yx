@@ -1,0 +1,86 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Git
+.git/
+.gitignore
+
+# Node (for video-studio, etc.)
+node_modules/
+npm-debug.log*
+
+# Data
+data/
+!data/.gitkeep
+!data/**/.gitkeep
+
+# Models (large files)
+models/
+
+# Logs
+logs/
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Testing
+.pytest_cache/
+.playwright/
+test-results/
+playwright-report/
+
+# Documentation
+docs/
+*.md
+!README.md
+
+# Backup
+*.bak
+*.backup
+
+# Temp
+tmp/
+temp/
+*.tmp
+
+# Specific project files
+report/
+daily-report-skill/
+playwright.config.js
+tests/
+package.json
+package-lock.json
+chat.py
+project_doctor.py
+build_knowledge_base.py
+classify_documents.py
+generate_report.bat
+setup_mysql.bat
+setup_mysql.py
+sync_mysql.bat
+sync_mysql.py
+rebuild_milvus.bat
+rebuild_milvus.py
+start_ui.bat
+T2使用说明书.pdf
+requirements-dev.txt
+pytest.ini

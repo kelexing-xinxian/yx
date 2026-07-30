@@ -16,3 +16,17 @@ duckduckgo-search>=6.0.0
 numexpr>=2.8.0
 gradio>=4.0.0
 pymysql>=1.1.0
+# 新增：多模态兜底视频合成 + 音频处理
+moviepy>=1.0.3
+pydub>=0.25.1
+numpy>=1.24.0
+opencv-python>=4.8.0
+Pillow>=10.0.0
+imageio>=2.31.0
+imageio-ffmpeg>=0.4.9
+# OCR兜底
+pytesseract>=0.3.10
+# TTS兜底（微软Edge免费语音）
+edge-tts>=6.1.0
+# 快速压缩包读写
+py7zr>=0.21.0

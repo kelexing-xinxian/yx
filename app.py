@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import subprocess
 import sys
 import time
 from datetime import datetime
@@ -16,6 +17,13 @@ from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(PROJECT_ROOT))
+
+# Preload torch to prevent Windows access violation segfault when
+# transformers imports it later alongside other C extensions.
+try:
+    import torch  # noqa: F401, E402
+except Exception:
+    pass
 
 from config.settings import (  # noqa: E402
     AGENT_CHAT_STRATEGY,
@@ -41,16 +49,30 @@ from src.pipeline.file_types import format_hint, gradio_file_types
 from src.pipeline.ingest import IngestPipeline, document_id_from_source  # noqa: E402
 from src.rag.retriever import RAGRetriever  # noqa: E402
 from src.assistant.hardware_assistant import HardwareAssistant  # noqa: E402
-from src.assistant.paradigms import PARADIGM_LABELS  # noqa: E402
+from src.assistant.constants import PARADIGM_LABELS  # noqa: E402
 from src.llm.deepseek_client import DeepSeekClient  # noqa: E402
 from src.storage.document_catalog import DocumentCatalog  # noqa: E402
 from src.storage.mysql_store import MySQLStore  # noqa: E402
 from src.services.cache_manager import invalidate_caches  # noqa: E402
+from src.multiagent.manager import MultiAgentManager  # noqa: E402
+from src.core.container import Application  # noqa: E402
+from src.services.chat_service import ChatService  # noqa: E402
+from src.services.document_service import DocumentService  # noqa: E402
+from src.services.search_service import SearchService  # noqa: E402
+from src.services.health_service import HealthService  # noqa: E402
 
 retriever = RAGRetriever()
 pipeline = IngestPipeline(store=retriever.store)
 catalog = DocumentCatalog()
 _assistant: HardwareAssistant | None = None
+_manager: MultiAgentManager | None = None
+
+# Initialize service layer
+app_ctx = Application.get_instance().initialize()
+chat_svc = ChatService(app_ctx)
+doc_svc = DocumentService(app_ctx)
+search_svc = SearchService(app_ctx)
+health_svc = HealthService(app_ctx)
 
 CHAT_EXAMPLES = [
     "Air3 如何充电？",
@@ -68,6 +90,13 @@ def _get_assistant() -> HardwareAssistant:
         _assistant = HardwareAssistant(retriever=retriever, catalog=catalog)
     return _assistant
 
+
+def _get_manager() -> MultiAgentManager:
+    global _manager
+    if _manager is None:
+        _manager = MultiAgentManager(retriever=retriever)
+    return _manager
+
 CSS_PATH = PROJECT_ROOT / "frontend" / "theme.css"
 CUSTOM_CSS = CSS_PATH.read_text(encoding="utf-8") if CSS_PATH.exists() else ""
 
@@ -83,9 +112,11 @@ SEARCH_EXAMPLES = [
 _JS_HEAD = r"""
 <script>
 ;(function() {
+  'use strict';
+
   var key = 'rag_theme';
   var verKey = 'rag_theme_ver';
-  var currentVer = 'v10-search-doc';
+  var currentVer = 'v12-enterprise';
   if (localStorage.getItem(verKey) !== currentVer) {
     localStorage.setItem(key, 'light');
     localStorage.setItem(verKey, currentVer);
@@ -95,6 +126,27 @@ _JS_HEAD = r"""
   document.documentElement.setAttribute('data-theme', theme);
   if (!saved) localStorage.setItem(key, 'light');
 
+  // ---------- Utilities ----------
+  function debounce(fn, wait) {
+    var t;
+    return function() {
+      clearTimeout(t);
+      t = setTimeout(fn, wait);
+    };
+  }
+
+  function prefersReducedMotion() {
+    return window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  }
+
+  function smoothScrollTo(el, offset) {
+    if (!el) return;
+    offset = offset || 80;
+    var top = el.getBoundingClientRect().top + window.pageYOffset - offset;
+    window.scrollTo({ top: top, behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
+  }
+
+  // ---------- Theme ----------
   function setToggleIcon() {
     var isDark = document.documentElement.getAttribute('data-theme') === 'dark';
     var btn = document.querySelector('button.theme-toggle');
@@ -109,6 +161,37 @@ _JS_HEAD = r"""
     setToggleIcon();
   };
 
+  // ---------- Toast Notifications ----------
+  window.showToast = function(message, type, duration) {
+    type = type || 'info';
+    duration = duration || 3200;
+    var icons = { success: '✓', warning: '⚠', error: '✕', info: 'ℹ' };
+    var toast = document.createElement('div');
+    toast.className = 'app-toast ' + type;
+    toast.setAttribute('role', 'alert');
+    toast.innerHTML = '<span style="font-weight:700">' + icons[type] + '</span><span>' + message + '</span>';
+    document.body.appendChild(toast);
+    setTimeout(function() {
+      toast.classList.add('fade-out');
+      setTimeout(function() { toast.remove(); }, 300);
+    }, duration);
+  };
+
+  // ---------- Global Loading Overlay ----------
+  function getLoadingOverlay() {
+    var el = document.querySelector('.global-loading-overlay');
+    if (!el) {
+      el = document.createElement('div');
+      el.className = 'global-loading-overlay';
+      el.innerHTML = '<div class="loading-spinner"></div>';
+      document.body.appendChild(el);
+    }
+    return el;
+  }
+  window.showLoading = function() { getLoadingOverlay().classList.add('active'); };
+  window.hideLoading = function() { getLoadingOverlay().classList.remove('active'); };
+
+  // ---------- Typewriter Effect ----------
   function initTypewriter() {
     var chat = document.querySelector('.typewriter-chat');
     if (!chat || chat.dataset.twReady) return;
@@ -131,11 +214,12 @@ _JS_HEAD = r"""
         if (i >= full.length) { clearInterval(timer); textEl.classList.remove('typing'); return; }
         shown += full.charAt(i++);
         textEl.textContent = shown;
-      }, 12);
+      }, 10);
     });
     observer.observe(chat, { childList: true, subtree: true, characterData: true });
   }
 
+  // ---------- Segment Control Visual Sync ----------
   function initSegmentControl() {
     document.querySelectorAll('.segment-control').forEach(function(group) {
       if (group.dataset.segReady) return;
@@ -143,15 +227,10 @@ _JS_HEAD = r"""
       var wrap = group.querySelector('.wrap') || group.querySelector('fieldset') || group;
       if (!wrap) return;
       function sync() {
-        var labels = wrap.querySelectorAll('label');
-        labels.forEach(function(l) {
-          if (l.querySelector('input:checked') || l.classList.contains('selected')) {
-            l.style.setProperty('color', '#fff', 'important');
-            l.style.setProperty('font-weight', '600', 'important');
-          } else {
-            l.style.setProperty('color', '', '');
-            l.style.setProperty('font-weight', '', '');
-          }
+        wrap.querySelectorAll('label').forEach(function(l) {
+          var checked = l.querySelector('input:checked') || l.classList.contains('selected');
+          l.style.setProperty('color', checked ? '#fff' : '', 'important');
+          l.style.setProperty('font-weight', checked ? '600' : '', 'important');
         });
       }
       wrap.addEventListener('click', function() { setTimeout(sync, 40); });
@@ -160,13 +239,20 @@ _JS_HEAD = r"""
     });
   }
 
+  // ---------- Keyboard Shortcuts ----------
   document.addEventListener('keydown', function(e) {
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
       var btn = document.querySelector('button#search-btn');
-      if (btn) btn.click();
+      if (btn) { e.preventDefault(); btn.click(); }
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'l') {
+      e.preventDefault();
+      var chatInput = document.querySelector('.chat-input-row textarea, .chat-composer textarea');
+      if (chatInput) { chatInput.focus(); }
     }
   });
 
+  // ---------- History Click ----------
   document.addEventListener('click', function(e) {
     var item = e.target.closest('.history-item');
     if (!item) return;
@@ -181,10 +267,11 @@ _JS_HEAD = r"""
     if (searchBtn) setTimeout(function() { searchBtn.click(); }, 120);
   });
 
+  // ---------- Ripple Effect ----------
   function initRipple() {
     document.addEventListener('click', function(e) {
       var btn = e.target.closest('button');
-      if (!btn || btn.disabled) return;
+      if (!btn || btn.disabled || btn.classList.contains('theme-toggle')) return;
       var rect = btn.getBoundingClientRect();
       var ripple = document.createElement('span');
       ripple.className = 'ripple';
@@ -197,6 +284,7 @@ _JS_HEAD = r"""
     });
   }
 
+  // ---------- Citation Pills ----------
   function transformCitePills(root) {
     var scope = root || document;
     scope.querySelectorAll('.agent-chatbot .message.bot, .agent-chatbot .message.assistant, .agent-chatbot [data-testid="bot"]').forEach(function(msg) {
@@ -219,9 +307,7 @@ _JS_HEAD = r"""
     if (target) {
       var panel = target.closest('.cite-panel-v2, .cite-list');
       if (panel) panel.scrollTop = Math.max(0, target.offsetTop - panel.offsetTop - 8);
-      document.querySelectorAll('.cite-card-v2.highlight').forEach(function(el) {
-        el.classList.remove('highlight');
-      });
+      document.querySelectorAll('.cite-card-v2.highlight').forEach(function(el) { el.classList.remove('highlight'); });
       target.classList.add('highlight');
       target.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       setTimeout(function() { target.classList.remove('highlight'); }, 2200);
@@ -236,24 +322,39 @@ _JS_HEAD = r"""
     pill.click();
   });
 
+  // ---------- Search Loading & Scroll ----------
   function initSearchLoading() {
     var searchBtn = document.querySelector('#search-btn');
+    var resultBox = document.querySelector('.search-panel');
     if (!searchBtn || searchBtn.dataset.loadReady) return;
     searchBtn.dataset.loadReady = '1';
     searchBtn.addEventListener('click', function() {
-      var panel = document.querySelector('.search-panel');
-      if (panel) panel.classList.add('is-searching');
+      if (resultBox) {
+        resultBox.classList.add('is-searching');
+        resultBox.classList.remove('has-error');
+      }
+      var input = document.querySelector('#search-input textarea, #search-input input');
+      if (input && !input.value.trim()) {
+        window.showToast('请输入检索关键词', 'warning');
+        input.focus();
+        return;
+      }
+      if (resultBox) smoothScrollTo(resultBox, 100);
     });
-    var resultBox = document.querySelector('.search-panel');
     if (resultBox) {
       new MutationObserver(function() {
-        if (resultBox.querySelector('.search-result-item, .search-error')) {
-          resultBox.classList.remove('is-searching');
+        var hasResult = resultBox.querySelector('.search-result-item, .search-error, .empty-state');
+        if (hasResult) resultBox.classList.remove('is-searching');
+        var err = resultBox.querySelector('.search-error');
+        if (err) {
+          resultBox.classList.add('has-error');
+          window.showToast('检索出现错误，请查看详情', 'error', 5000);
         }
       }).observe(resultBox, { childList: true, subtree: true });
     }
   }
 
+  // ---------- Upload Dropzone ----------
   function initUploadDropzone() {
     document.querySelectorAll('.upload-dropzone').forEach(function(zone) {
       if (zone.dataset.dzReady) return;
@@ -264,11 +365,115 @@ _JS_HEAD = r"""
     });
   }
 
+  // ---------- Input Focus Glow ----------
+  function initInputFocus() {
+    document.querySelectorAll('.search-bar-wrap, .chat-composer').forEach(function(wrap) {
+      var input = wrap.querySelector('textarea, input');
+      if (!input) return;
+      input.addEventListener('focus', function() { wrap.classList.add('is-focused'); });
+      input.addEventListener('blur', function() { wrap.classList.remove('is-focused'); });
+    });
+  }
+
+  // ---------- Scroll Reveal Animation ----------
+  function initScrollReveal() {
+    if (prefersReducedMotion()) return;
+    var targets = document.querySelectorAll('.section-card, .pro-card, .panel-left, .panel-center, .panel-right, .doc-mgmt-upload, .doc-mgmt-delete, .doc-mgmt-aside');
+    var observer = new IntersectionObserver(function(entries) {
+      entries.forEach(function(entry) {
+        if (entry.isIntersecting) {
+          entry.target.classList.add('is-visible');
+          observer.unobserve(entry.target);
+        }
+      });
+    }, { threshold: 0.08, rootMargin: '0px 0px -40px 0px' });
+    targets.forEach(function(el) {
+      el.classList.add('reveal-on-scroll');
+      observer.observe(el);
+    });
+  }
+
+  // ---------- Button Loading State ----------
+  function setButtonLoading(btn, loading) {
+    if (!btn) return;
+    if (loading) {
+      btn.dataset.originalText = btn.textContent || '';
+      btn.classList.add('is-loading');
+      btn.disabled = true;
+    } else {
+      btn.classList.remove('is-loading');
+      btn.disabled = false;
+      if (btn.dataset.originalText) btn.textContent = btn.dataset.originalText;
+    }
+  }
+
+  function initButtonLoading() {
+    document.querySelectorAll('button').forEach(function(btn) {
+      if (btn.dataset.blReady) return;
+      btn.dataset.blReady = '1';
+      btn.addEventListener('click', function() {
+        if (btn.id === 'search-btn' || btn.classList.contains('chat-send-btn') || btn.classList.contains('doc-primary-btn')) {
+          setButtonLoading(btn, true);
+          setTimeout(function() { setButtonLoading(btn, false); }, 2500);
+        }
+      });
+    });
+  }
+
+  // ---------- Error Boundary ----------
+  window.addEventListener('error', function(e) {
+    console.warn('UI error captured:', e.message);
+    if (e.message && e.message.indexOf('Gradio') === -1) {
+      window.showToast('页面出现脚本错误，请刷新重试', 'error', 4000);
+    }
+  });
+
+  // ---------- Chat Auto-scroll ----------
+  function initChatScroll() {
+    var chat = document.querySelector('.agent-chatbot');
+    if (!chat) return;
+    var observer = new MutationObserver(debounce(function() {
+      var messages = chat.querySelectorAll('.message');
+      if (messages.length) {
+        messages[messages.length - 1].scrollIntoView({ behavior: 'smooth', block: 'end' });
+      }
+    }, 120));
+    observer.observe(chat, { childList: true, subtree: true });
+  }
+
+  // ---------- Hide Gradio 6.x Queue Status Indicator ----------
+  // Gradio 6.x renders "queue: 1/1 | 4.7s" in floating overlays that overlap UI.
+  // Class names are dynamically generated, so we detect by textContent.
+  function hideQueueIndicators() {
+    var all = document.querySelectorAll('*');
+    for (var i = 0; i < all.length; i++) {
+      var el = all[i];
+      // Only check leaf-ish text nodes (skip containers that would match trivially)
+      var text = (el.textContent || '').trim();
+      if (text.length < 40 && /^queue[:\s]/i.test(text) && el.children.length <= 2) {
+        el.style.display = 'none';
+        el.style.visibility = 'hidden';
+        el.style.opacity = '0';
+        el.style.pointerEvents = 'none';
+        el.style.height = '0';
+        el.style.overflow = 'hidden';
+      }
+    }
+  }
+  // Run immediately and on DOM mutations
+  hideQueueIndicators();
+  new MutationObserver(hideQueueIndicators).observe(document.body, { childList: true, subtree: true, characterData: true });
+
+  // ---------- Initialization ----------
   function initSearchUX() {
     initSegmentControl();
     initRipple();
     initSearchLoading();
     initUploadDropzone();
+    initInputFocus();
+    initScrollReveal();
+    initButtonLoading();
+    initChatScroll();
     setTimeout(function() { transformCitePills(); }, 800);
     new MutationObserver(function() { transformCitePills(); }).observe(document.body, { childList: true, subtree: true });
   }
@@ -285,6 +490,23 @@ _JS_HEAD = r"""
   window.toggleAdvancedDrawer = function() {
     document.querySelectorAll('.advanced-drawer').forEach(function(el) {
       el.classList.toggle('is-collapsed');
+    });
+  };
+
+  window.switchAgentMode = function(mode) {
+    var opts = document.querySelectorAll('#mode-switch .mode-option');
+    opts.forEach(function(opt) {
+      opt.classList.toggle('active', opt.getAttribute('data-mode') === mode);
+    });
+    var radioWrap = document.querySelector('#agent-mode-radio');
+    if (!radioWrap) return;
+    var inputs = radioWrap.querySelectorAll('input[type="radio"]');
+    inputs.forEach(function(inp) {
+      if (inp.value === mode) {
+        inp.checked = true;
+        inp.dispatchEvent(new Event('change', { bubbles: true }));
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+      }
     });
   };
 })();
@@ -339,10 +561,14 @@ def _empty_state(title: str, desc: str = "", *, thinking: bool = False) -> str:
 def _ai_status_indicator(online: bool) -> str:
     state = "online" if online else "offline"
     label = "LangChain 就绪" if online else "模型未配置"
+    sub = "知识库 + 联网" if online else "请在 .env 配置 DEEPSEEK_API_KEY"
+    icon = "⚡" if online else "🔌"
     return (
-        f'<div class="ai-status-indicator {state}">'
+        f'<div class="ai-status-indicator {state}" role="status" aria-live="polite">'
         f'<span class="ai-breathe"></span>'
-        f'<span class="ai-label">{label}</span>'
+        f'<span class="ai-icon">{icon}</span>'
+        f'<span class="ai-text"><span class="ai-label">{label}</span>'
+        f'<span class="ai-sub">{sub}</span></span>'
         f"</div>"
     )
 
@@ -351,15 +577,19 @@ def _agent_status_html(online: bool, extra: str = "") -> str:
     if online:
         extra_html = f'<span class="status-extra">{_escape_html(extra)}</span>' if extra else ""
         return (
-            f'<div class="status-bar online">'
+            f'<div class="status-bar online" role="status">'
             f'<span class="status-dot ok"></span>'
-            f'<span class="status-text">LangChain 智能体在线 · 知识库 + 联网</span>'
+            f'<span class="status-text">智能体在线</span>'
+            f'<span class="status-divider"></span>'
+            f'<span class="status-badge">KB + Web</span>'
             f"{extra_html}</div>"
         )
     return (
-        '<div class="status-bar offline">'
+        '<div class="status-bar offline" role="status">'
         '<span class="status-dot warn"></span>'
-        '<span class="status-text">请在 .env 配置 DEEPSEEK_API_KEY 后重启服务</span>'
+        '<span class="status-text">API 未配置</span>'
+        '<span class="status-divider"></span>'
+        '<span class="status-hint">请配置 DEEPSEEK_API_KEY</span>'
         "</div>"
     )
 
@@ -875,10 +1105,15 @@ def _after_doc_change() -> tuple[gr.update, gr.update, gr.update, str, str, str,
 
 
 def refresh_health() -> str:
+    logger.info("Refreshing health via HealthService")
+    health_svc.check()
     return _build_health_html()
 
 
 def refresh_all() -> tuple:
+    logger.info("Refreshing all panels via services")
+    doc_svc.get_stats()
+    health_svc.check()
     return _after_doc_change()
 
 
@@ -888,60 +1123,32 @@ def _dropdown_update() -> gr.update:
 
 
 def upload_document(file_obj, custom_doc_id: str, progress=gr.Progress()) -> tuple:
+    def on_progress(msg: str, pct: float) -> None:
+        progress(pct, desc=msg)
+
+    logger.info("Uploading document via DocumentService: %s", file_obj)
+    result = doc_svc.upload(file_obj, custom_doc_id, progress_callback=on_progress)
     empty = _after_doc_change()
-    if file_obj is None:
-        return ("请先选择文件。", *empty)
 
-    file_path = Path(file_obj if isinstance(file_obj, str) else file_obj)
-    doc_id = custom_doc_id.strip() or document_id_from_source(file_path.name)
+    if not result.get("success"):
+        logger.warning("Upload failed: %s", result.get("message"))
+        return (result.get("message", "入库失败"), *empty)
 
-    def on_progress(message: str, pct: float) -> None:
-        progress(pct, desc=message)
-
-    try:
-        result = pipeline.ingest_file(
-            file_path,
-            document_id=doc_id,
-            replace=True,
-            on_progress=on_progress,
-        )
-        catalog.classify_document(result.document_id, result.chunk_count)
-        mysql_note = ""
-        if MySQLStore.is_enabled():
-            mysql_note = "\nMySQL：已同步至 yingjianzhushou"
-        msg = (
-            f"入库成功：{result.message}\n"
-            f"文档 ID：{result.document_id}\n"
-            f"来源：{result.source}\n"
-            f"本次入库：{result.chunk_count} 片段\n"
-            f"知识库总计：{result.total_entities} 片段"
-            f"{mysql_note}"
-        )
-        refreshed = _after_doc_change()
-        return (msg, *refreshed)
-    except (MinerUError, FileNotFoundError, ValueError) as e:
-        return (f"入库失败：{e}", *_after_doc_change())
-    except Exception as e:
-        logger.exception("Upload failed: %s", e)
-        return (f"入库失败：系统错误，请稍后重试。（{type(e).__name__}）", *_after_doc_change())
+    refreshed = _after_doc_change()
+    return (result.get("message", "入库成功"), *refreshed)
 
 
 def delete_document(doc_id: str) -> tuple[str, gr.update, gr.update, str, str, str, gr.update, str, str]:
-    if not doc_id:
-        return ("请选择要删除的文档。", *_after_doc_change())
+    logger.info("Deleting document via DocumentService: %s", doc_id)
+    result = doc_svc.delete(doc_id)
+    empty = _after_doc_change()
 
-    deleted = retriever.store.delete_document(doc_id)
-    if MySQLStore.is_enabled():
-        try:
-            MySQLStore().delete_document(doc_id)
-        except Exception as e:
-            refreshed = _after_doc_change()
-            return (f"Milvus 已删除 {deleted} 片段，但 MySQL 删除失败：{e}", *refreshed)
+    if not result.get("success"):
+        logger.warning("Delete failed: %s", result.get("message"))
+        return (result.get("message", "删除失败"), *empty)
 
-    mysql_note = "，MySQL 已同步" if MySQLStore.is_enabled() else ""
-    msg = f"已删除文档「{doc_id}」（{deleted} 个片段{mysql_note}）。"
     refreshed = _after_doc_change()
-    return (msg, *refreshed)
+    return (result.get("message", "已删除"), *refreshed)
 
 
 def _format_chat_sources_html(
@@ -1011,6 +1218,7 @@ def chat_with_assistant(
     paradigm: str = "auto",
     enable_web: bool = True,
 ):
+    logger.info("Starting single-agent chat via ChatService: %s", message[:50])
     empty_trace = _format_agent_trace_html(PARADIGM_LABELS.get(paradigm, paradigm), [])
     if not message.strip():
         yield (
@@ -1026,43 +1234,57 @@ def chat_with_assistant(
     loading_sources = _format_chat_sources_html([], thinking=True)
     yield history, loading_sources, loading_status, loading_trace
 
-    doc_ids = _doc_ids_for_category(
-        category,
-        selected_docs if selected_docs else None,
-        exclude_test=exclude_test,
-    )
-    assistant = _get_assistant()
-    start = time.time()
-    user_turn = {"role": "user", "content": message.strip()}
-    history_with_user = history + [user_turn]
-
     sources_html = loading_sources
     trace_html = loading_trace
     status_html = loading_status
-    partial_answer = ""
-    final_result: dict[str, Any] | None = None
+    history_with_user = history
 
-    for event in assistant.ask_stream(
+    for event in chat_svc.chat_single_agent(
         message.strip(),
-        top_k=int(top_k),
+        history,
         category=category,
-        document_ids=doc_ids,
         strategy=strategy,
+        top_k=top_k,
         rerank=rerank,
+        selected_docs=selected_docs if selected_docs else None,
+        exclude_test=exclude_test,
         paradigm=paradigm,
         enable_web=enable_web,
     ):
         kind = event.get("event")
+        data = event.get("data", {})
+
+        if kind == "empty":
+            yield (
+                data.get("history", history),
+                _format_chat_sources_html([]),
+                _agent_status_html(DeepSeekClient.is_configured()),
+                empty_trace,
+            )
+            return
+
+        if kind == "error":
+            msg = data.get("message", "错误")
+            yield (
+                history,
+                _format_chat_sources_html([]),
+                _agent_status_html(DeepSeekClient.is_configured(), msg),
+                empty_trace,
+            )
+            return
+
+        history_with_user = data.get("history", history_with_user)
+
         if kind == "retrieval":
             sources_html = _format_chat_sources_html(
-                event.get("sources") or [],
+                data.get("sources") or [],
                 query=message.strip(),
             )
             trace_html = _format_agent_trace_html(
-                event.get("paradigm_label") or paradigm,
-                event.get("trace") or [],
+                data.get("paradigm_label") or paradigm,
+                data.get("trace") or [],
             )
-            retrieval_ms = float(event.get("retrieval_ms") or 0)
+            retrieval_ms = float(data.get("retrieval_ms") or 0)
             status_html = _agent_status_html(
                 DeepSeekClient.is_configured(),
                 f"检索 {retrieval_ms:.0f}ms · 生成中…",
@@ -1071,53 +1293,28 @@ def chat_with_assistant(
         elif kind == "status":
             status_html = _agent_status_html(
                 DeepSeekClient.is_configured(),
-                event.get("message") or "处理中…",
+                data.get("status") or "处理中…",
             )
             yield history_with_user, sources_html, status_html, trace_html
         elif kind == "token":
-            partial_answer += event.get("text") or ""
-            streaming_history = history_with_user + [{"role": "assistant", "content": partial_answer}]
-            yield streaming_history, sources_html, status_html, trace_html
+            yield data.get("history", history_with_user), sources_html, status_html, trace_html
         elif kind == "done":
-            final_result = event.get("result") or {}
+            final_history = data.get("history", history_with_user)
+            sources = data.get("sources") or []
+            trace_html = _format_agent_trace_html(
+                data.get("paradigm_label") or paradigm,
+                data.get("trace") or [],
+                plan=data.get("plan") or [],
+                reflection=data.get("reflection") or "",
+            )
+            sources_html = _format_chat_sources_html(sources, query=message.strip())
+            status_html = _agent_status_html(
+                DeepSeekClient.is_configured(),
+                data.get("status") or "完成",
+            )
+            yield final_history, gr.update(value=sources_html), status_html, trace_html
 
-    elapsed = time.time() - start
-    result = final_result or {
-        "answer": partial_answer or "未能生成回答，请重试。",
-        "sources": [],
-        "trace": [],
-        "paradigm_label": paradigm,
-        "paradigm": paradigm,
-        "plan": [],
-        "reflection": "",
-    }
-
-    sources = result.get("sources") or []
-    citation = "".join(f" [{i}]" for i in range(1, len(sources) + 1))
-    answer = (result.get("answer") or partial_answer) + (citation if sources else "")
-
-    final_history = history_with_user + [{"role": "assistant", "content": answer}]
-    extras = [f"{elapsed:.1f}s"]
-    if category != "全部":
-        extras.append(f"范围：{category}")
-    extras.append(result.get("paradigm_label") or paradigm)
-    if enable_web:
-        extras.append("联网开")
-    else:
-        extras.append("联网关")
-    if any(t.get("tool") == "web_search" for t in result.get("trace") or []):
-        extras.append("已联网检索")
-    if result.get("paradigm") == "fallback":
-        extras.append("已降级")
-    status_html = _agent_status_html(DeepSeekClient.is_configured(), " · ".join(extras))
-    trace_html = _format_agent_trace_html(
-        result.get("paradigm_label") or paradigm,
-        result.get("trace") or [],
-        plan=result.get("plan") or [],
-        reflection=result.get("reflection") or "",
-    )
-    sources_html = _format_chat_sources_html(sources, query=message.strip())
-    yield final_history, gr.update(value=sources_html), status_html, trace_html
+    logger.info("Single-agent chat completed")
 
 
 def clear_chat_session() -> tuple[list, str, str, str]:
@@ -1132,18 +1329,776 @@ def clear_chat_session() -> tuple[list, str, str, str]:
     )
 
 
-def _delete_all_documents() -> tuple:
-    doc_ids = [d["document_id"] for d in retriever.list_documents()]
-    deleted = pipeline.store.delete_all() if pipeline.store.count() > 0 else 0
-    if MySQLStore.is_enabled():
-        for doc_id in doc_ids:
+# ---------- Multimodal Multi-Agent helpers ----------
+
+# Agent metadata (mirrors manager.py AGENT_META)
+_MM_AGENTS: dict[str, dict[str, str]] = {
+    "orchestrator": {"name": "调度官", "icon": "🎯", "desc": "意图分析与任务调度"},
+    "retrieval": {"name": "检索专家", "icon": "🔍", "desc": "知识库检索与联网搜索"},
+    "vision": {"name": "视觉专家", "icon": "👁️", "desc": "OCR识别与图片分析"},
+    "content": {"name": "内容专家", "icon": "✍️", "desc": "图文内容生成"},
+    "audio": {"name": "语音专家", "icon": "🔊", "desc": "TTS语音合成"},
+}
+
+
+def _mm_status_html(state: str, message: str = "") -> str:
+    """Render a compact status orb."""
+    dot_class = {"loading": "", "done": "success", "error": "idle"}.get(state, "idle")
+    icon = {"loading": "🤖", "done": "✨", "error": "⚠️"}.get(state, "ℹ️")
+    return (
+        f'<div class="agent-orb"><span class="orb-dot {dot_class}"></span>'
+        f'<span>{icon} {message}</span></div>'
+    )
+
+
+def _mm_intent_label(intent: str) -> str:
+    labels = {
+        "text_qa": "文本问答",
+        "image_text_qa": "图文问答",
+        "chart_generation": "图表生成",
+    }
+    return labels.get(intent, intent)
+
+
+def _mm_format_sources(sources: list[dict]) -> str:
+    if not sources:
+        return ""
+    parts = ['<div class="mm-sources"><div class="mm-sources-title">📎 信息来源</div>']
+    for i, src in enumerate(sources[:5], 1):
+        src_type = src.get("type", "unknown")
+        type_labels = {"knowledge_base": "📚 知识库", "web_search": "🌐 联网"}
+        type_label = type_labels.get(src_type, src_type)
+        heading = str(src.get("heading", ""))
+        content = str(src.get("content", ""))[:200]
+        score = src.get("score", 0)
+        score_bar = ""
+        if score and isinstance(score, (int, float)):
+            pct = min(100, int(score * 100))
+            score_bar = f'<div class="mm-score-bar"><div class="mm-score-fill" style="width:{pct}%"></div></div>'
+        parts.append(
+            f'<div class="mm-source-item">'
+            f'<div class="mm-source-head">'
+            f'<span class="mm-source-type">{type_label}</span>'
+            f'{f"<span class=\"mm-source-heading\">{heading}</span>" if heading else ""}'
+            f'</div>'
+            f'<div class="mm-source-content">{content}</div>'
+            f'{score_bar}'
+            f'</div>'
+        )
+    parts.append("</div>")
+    return "".join(parts)
+
+
+def _mm_timeline_html(
+    steps: list[dict[str, Any]],
+    active_agent: str | None = None,
+    loading: bool = False,
+) -> str:
+    """Render the agent execution timeline as HTML.
+
+    steps: list of {"agent": str, "name": str, "icon": str, "duration": float, "summary": str}
+    """
+    if not steps and not active_agent:
+        return '<div class="mm-timeline-empty">等待任务启动…</div>'
+
+    parts = ['<div class="mm-timeline">']
+
+    # Show completed steps
+    for step in steps:
+        agent = step.get("agent", "")
+        name = step.get("name", agent)
+        icon = step.get("icon", "⚙️")
+        duration = step.get("duration", 0)
+        summary = step.get("summary", "")
+        parts.append(
+            f'<div class="mm-tl-step done">'
+            f'<div class="mm-tl-icon">{icon}</div>'
+            f'<div class="mm-tl-body">'
+            f'<div class="mm-tl-head">'
+            f'<span class="mm-tl-name">{name}</span>'
+            f'<span class="mm-tl-time">{duration:.1f}s</span>'
+            f'</div>'
+            f'<div class="mm-tl-summary">{summary}</div>'
+            f'</div>'
+            f'<div class="mm-tl-check">✓</div>'
+            f'</div>'
+        )
+
+    # Show active agent (in-progress)
+    if active_agent and active_agent not in [s.get("agent") for s in steps]:
+        meta = _MM_AGENTS.get(active_agent, {"name": active_agent, "icon": "⚙️", "desc": ""})
+        parts.append(
+            f'<div class="mm-tl-step active">'
+            f'<div class="mm-tl-icon mm-tl-spin">{meta["icon"]}</div>'
+            f'<div class="mm-tl-body">'
+            f'<div class="mm-tl-head">'
+            f'<span class="mm-tl-name">{meta["name"]}</span>'
+            f'<span class="mm-tl-badge">执行中</span>'
+            f'</div>'
+            f'<div class="mm-tl-summary">{meta["desc"]}</div>'
+            f'</div>'
+            f'</div>'
+        )
+
+    # Show pending agents (predicted based on modalities)
+    if loading and steps:
+        completed = {s.get("agent") for s in steps}
+        if active_agent:
+            completed.add(active_agent)
+        # Show all possible remaining agents
+        for agent_id, meta in _MM_AGENTS.items():
+            if agent_id not in completed and agent_id != "orchestrator":
+                parts.append(
+                    f'<div class="mm-tl-step pending">'
+                    f'<div class="mm-tl-icon mm-tl-dim">{meta["icon"]}</div>'
+                    f'<div class="mm-tl-body">'
+                    f'<div class="mm-tl-head">'
+                    f'<span class="mm-tl-name mm-tl-dim">{meta["name"]}</span>'
+                    f'</div>'
+                    f'</div>'
+                    f'</div>'
+                )
+
+    parts.append("</div>")
+    return "".join(parts)
+
+
+def _mm_result_stats_html(result: dict[str, Any]) -> str:
+    """Render result statistics as a compact stats bar."""
+    stats: list[tuple[str, str]] = []
+    exec_time = result.get("execution_time", 0)
+    if exec_time:
+        stats.append(("⏱", f"{exec_time:.1f}s"))
+    intent = result.get("intent", "")
+    if intent:
+        stats.append(("🎯", _mm_intent_label(intent)))
+    modalities = result.get("modalities", [])
+    if modalities:
+        mod_labels = {"text": "文本", "image": "图片", "audio": "语音", "chart": "图表"}
+        mod_text = " · ".join(mod_labels.get(m, m) for m in modalities)
+        stats.append(("📦", mod_text))
+    images = result.get("images", [])
+    if images:
+        stats.append(("🖼", f"{len(images)}图"))
+    charts = result.get("charts", [])
+    if charts:
+        stats.append(("📊", f"{len(charts)}图表"))
+    if result.get("audio_path"):
+        stats.append(("🔊", "语音"))
+    if result.get("fallback_used"):
+        stats.append(("⚠️", "已降级"))
+    completeness = result.get("completeness_score", 0)
+    if completeness:
+        stats.append(("📈", f"充分性{completeness:.0%}"))
+
+    if not stats:
+        return ""
+
+    items = "".join(
+        f'<span class="mm-stat-item">{icon} {label}</span>'
+        for icon, label in stats
+    )
+    return f'<div class="mm-stats-bar">{items}</div>'
+
+
+# =============================================================
+# H1~H4: 多模态 UI 渲染辅助函数
+# =============================================================
+
+def _mm_gallery_with_badges_html(
+    gallery_paths: list[str] | None,
+    image_origins: list[dict[str, Any]] | None = None,
+) -> str:
+    """H1: 渲染带来源角标的图片网格（替代 gr.Gallery 默认样式）。
+
+    image_origins: list of {path, origin, source_label, title, relevance_score}
+    当 origins 中找不到路径时，兜底为 "AI生成"。
+    """
+    paths: list[str] = []
+    if gallery_paths:
+        paths = [p for p in gallery_paths if p]
+    if not paths and image_origins:
+        paths = [o.get("path") for o in image_origins if o.get("path")]
+    if not paths:
+        return '<div class="mm-gallery-empty">🖼 暂无生成图片<br><span class="empty-hint">勾选「图片生成」并在提问中要求图文结合即可</span></div>'
+
+    # 构建 path -> meta 映射
+    meta_map: dict[str, dict[str, Any]] = {}
+    for o in (image_origins or []):
+        p = o.get("path", "")
+        if p:
             try:
-                MySQLStore().delete_document(doc_id)
+                meta_map[str(Path(p).resolve())] = o
             except Exception:
-                pass
+                meta_map[p] = o
+
+    cards: list[str] = []
+    for p in paths:
+        origin = "ai_generated"
+        label = "AI生成"
+        title = ""
+        score = None
+        try:
+            meta = meta_map.get(str(Path(p).resolve()), meta_map.get(p, {}))
+        except Exception:
+            meta = meta_map.get(p, {})
+        if meta:
+            origin = meta.get("origin") or origin
+            label = meta.get("source_label") or label
+            title = meta.get("title") or title
+            score = meta.get("relevance_score")
+        # origin -> badge class
+        cls_map = {"kb": "kb", "knowledge_base": "kb", "web": "web", "user": "web",
+                   "ai_generated": "ai", "ai": "ai", "chart": "chart"}
+        badge_cls = cls_map.get(origin, "ai")
+        score_html = ""
+        if isinstance(score, (int, float)) and score > 0:
+            score_html = f'<div class="mm-img-score">{float(score):.2f}</div>'
+        title_attr = f' title="{_escape_html(title or label)}"' if title else ""
+        cards.append(
+            f'<div class="mm-image-card">'
+            f'<div class="mm-img-badge {badge_cls}">{_escape_html(label)}</div>'
+            f'<img src="file={_escape_html(str(p))}"{title_attr} alt="{_escape_html(label)}">'
+            f'{score_html}'
+            f'</div>'
+        )
+    return f'<div class="mm-gallery-grid">{"".join(cards)}</div>'
+
+
+def _mm_storyboard_card_html(storyboard: dict[str, Any] | None) -> str:
+    """H2: 渲染视频分镜脚本预览卡片（含 3 个状态徽章 + 确认/跳过按钮占位）。
+
+    注意：真正的 Button 事件绑定在 Gradio 层，此函数只渲染视觉部分。
+    """
+    if not storyboard or not storyboard.get("shots"):
+        status = storyboard.get("status") if storyboard else ""
+        if status == "user_skipped":
+            return '<div class="mm-storyboard-card"><div class="mm-sb-title">🎬 视频脚本</div><div class="mm-sb-status-pill generating" style="background:rgba(139,92,246,0.1);color:#7c3aed">⏭ 用户已跳过视频生成</div></div>'
+        if status == "error":
+            err = _escape_html(str(storyboard.get("error", "未知错误")))
+            return f'<div class="mm-storyboard-card"><div class="mm-sb-title">🎬 视频脚本</div><div class="mm-sb-status-pill generating" style="background:rgba(239,68,68,0.1);color:#dc2626">❌ 生成失败</div><div style="margin-top:8px;font-size:12px;color:var(--text-muted)">{err}</div></div>'
+        return '<div class="mm-gallery-empty">🎬 暂无视频脚本<br><span class="empty-hint">提问中包含「演示/视频」且已生成图文回答时，将自动产出分镜脚本供确认</span></div>'
+
+    sb = storyboard
+    status = sb.get("status", "generated")
+    status_map = {
+        "pending_user_confirm": ("待人工确认", "pending", "background:rgba(245,158,11,0.12);color:#d97706"),
+        "generated":           ("已生成（未确认）", "pending", "background:rgba(245,158,11,0.12);color:#d97706"),
+        "generating":          ("生成中…", "generating", "background:rgba(59,130,246,0.1);color:#2563eb"),
+        "done":                ("已生成", "done", "background:rgba(16,185,129,0.1);color:#059669"),
+        "failed":              ("失败", "error", "background:rgba(239,68,68,0.1);color:#dc2626"),
+        "error":               ("错误", "error", "background:rgba(239,68,68,0.1);color:#dc2626"),
+    }
+    label, cls, style = status_map.get(status, status_map["generated"])
+    total_dur = int(sb.get("video_duration_sec_total", 0) or 0)
+    n_shots = int(sb.get("n_shots") or len(sb.get("shots") or []))
+    style_note = _escape_html(sb.get("style_note", ""))
+
+    shots_html_parts = []
+    for shot in (sb.get("shots") or []):
+        scene_no = shot.get("scene_no", "?")
+        title = _escape_html(str(shot.get("title", "") or ""))
+        desc = _escape_html(str(shot.get("description", "") or ""))
+        narration = _escape_html(str(shot.get("narration", "") or ""))
+        dur = int(shot.get("duration_sec", 3) or 3)
+        shots_html_parts.append(
+            f'<div class="mm-shot-item">'
+            f'<div style="display:flex;align-items:center;margin-bottom:6px">'
+            f'<span class="mm-shot-no">{scene_no}</span>'
+            f'<span class="mm-shot-title">{title or ("分镜" + str(scene_no))}</span>'
+            f'</div>'
+            f'<div class="mm-shot-desc">{desc or "—"}</div>'
+            f"""{(f'''<div class="mm-shot-narration">&#128266; {narration}</div>''' if narration else '')}"""
+            f'<div style="margin-top:8px;display:flex;justify-content:space-between;align-items:center">'
+            f'<span class="mm-shot-duration">&#9201; {dur}s</span>'
+            f"""{(f'''<span class="mm-img-badge kb" style="position:static;opacity:0.75;font-size:10px;padding:2px 6px">图#{int(shot['recommended_image_index'])+1}</span>''' if isinstance(shot.get('recommended_image_index'), int) and shot['recommended_image_index'] is not None else '')}"""
+            f'</div>'
+            f'</div>'
+        )
+    shots_html = "".join(shots_html_parts)
+
+    # 状态提示（非 pending 时不显示操作提示）
+    actions_hint = ""
+    if status in ("pending_user_confirm", "generated"):
+        actions_hint = (
+            '<div class="mm-sb-actions">'
+            '<span class="mm-btn-primary" style="pointer-events:none;opacity:0.9">✅ 请点击下方「确认生成视频」按钮</span>'
+            '<span class="mm-btn-secondary" style="pointer-events:none;opacity:0.9">⏭ 或点击「跳过视频生成」</span>'
+            '<span class="mm-btn-ghost" style="pointer-events:none">💡 分镜可由大模型调整，重发提问即可重新生成</span>'
+            '</div>'
+        )
+    elif status == "generating":
+        actions_hint = (
+            '<div class="mm-sb-actions">'
+            '<span class="mm-btn-primary" style="pointer-events:none;background:linear-gradient(135deg,#0ea5e9,#06b6d4)">⏳ 视频合成中，请稍候…</span>'
+            '</div>'
+        )
+    elif status == "done":
+        final_vid = sb.get("final_video", "")
+        actions_hint = (
+            '<div class="mm-sb-actions">'
+            f'<span class="mm-btn-primary" style="pointer-events:none;background:rgba(16,185,129,0.15);color:#059669;border:1px solid rgba(16,185,129,0.3)">✔ 视频已生成，请切换到「🎬 生成视频」Tab 查看</span>'
+            + (f'<span class="mm-btn-ghost" style="pointer-events:none">&#128193; {_escape_html(str(Path(final_vid).name))}</span>' if final_vid else "")
+            + '</div>'
+        )
+
+    header = (
+        f'<div class="mm-sb-header">'
+        f'<div class="mm-sb-title">🎬 视频分镜脚本（{n_shots}个镜头 · 共约{total_dur}s）</div>'
+        f'<span class="mm-sb-status-pill {cls}" style="{style}">{label}</span>'
+        f'</div>'
+    )
+    meta = ""
+    if style_note:
+        meta = f'<div style="font-size:12px;color:var(--text-muted);margin-bottom:10px">&#127910; 风格：{style_note}</div>'
+    return (
+        f'<div class="mm-storyboard-card">'
+        f'{header}'
+        f'{meta}'
+        f'<div class="mm-shot-list">{shots_html}</div>'
+        f'{actions_hint}'
+        f'</div>'
+    )
+
+
+def _mm_completeness_pills_html(
+    text_score: float | None,
+    image_score: float | None,
+    script_score: float | None,
+) -> str:
+    """H3: 三维充分性评分徽章条（good/medium/low 三档）。"""
+    def _pill(icon: str, label: str, score: float | None) -> str:
+        s = float(score) if isinstance(score, (int, float)) else 0.0
+        if s >= 0.8:
+            cls = "good"
+        elif s >= 0.5:
+            cls = "medium"
+        else:
+            cls = "low"
+        if s <= 0:
+            return ""
+        return (
+            f'<span class="mm-completeness-pill {cls}">'
+            f'<span class="mm-cpill-icon">{icon}</span>'
+            f'<span class="mm-cpill-label">{label} {s:.0%}</span>'
+            f'</span>'
+        )
+    pills = "".join([
+        _pill("📝", "文字", text_score),
+        _pill("🖼", "图片", image_score),
+        _pill("🎬", "脚本", script_score),
+    ])
+    if not pills:
+        return ""
+    return f'<div class="mm-completeness-bar">{pills}</div>'
+
+
+def _mm_shimmer_answer() -> str:
+    """H4: 回答加载时的 shimmer 骨架（title + 5line）。"""
+    return (
+        '<div class="mm-shimmer-wrap">'
+        '<div class="mm-shimmer mm-shimmer-title"></div>'
+        '<div class="mm-shimmer mm-shimmer-line"></div>'
+        '<div class="mm-shimmer mm-shimmer-line" style="width:92%"></div>'
+        '<div class="mm-shimmer mm-shimmer-line" style="width:84%"></div>'
+        '<div class="mm-shimmer mm-shimmer-line" style="width:76%"></div>'
+        '<div class="mm-shimmer mm-shimmer-line" style="width:68%"></div>'
+        '</div>'
+    )
+
+
+def _mm_shimmer_media(kind: str = "image") -> str:
+    """H4: 图片/视频 加载骨架。 kind in {image, video}。"""
+    if kind == "video":
+        return '<div class="mm-shimmer-wrap"><div class="mm-shimmer mm-shimmer-video"></div></div>'
+    return (
+        '<div class="mm-shimmer-wrap"><div class="mm-gallery-grid">'
+        + '<div class="mm-shimmer mm-shimmer-img"></div>' * 3
+        + '</div></div>'
+    )
+
+
+# --------- chat_multiagent（yield 扩展为 10-tuple） ---------
+def chat_multiagent(
+    message: str,
+    history: list,
+    images: list | None,
+    enable_tts: bool,
+    enable_image_gen: bool,
+    enable_video_gen: bool,
+):
+    """Multi-agent multimodal chat — yields 11-tuple:
+
+    (chatbot, sources, status, timeline, gallery, video, audio,
+     gallery_badges_html, storyboard_html, completeness_html, pending_sb)
+    """
+    logger.info("Starting multi-agent chat via ChatService: %s", message[:50])
+    # 默认空的 3 个 H* 组件
+    _empty_gallery_html = _mm_gallery_with_badges_html(None, None)
+    _empty_storyboard_html = _mm_storyboard_card_html(None)
+    _empty_completeness_html = _mm_completeness_pills_html(None, None, None)
+
+    if not message.strip():
+        yield (history, "", "", _mm_timeline_html([]), None, None, None,
+               _empty_gallery_html, _empty_storyboard_html, _empty_completeness_html, {})
+        return
+
+    if not DeepSeekClient.is_configured():
+        yield (
+            history + [
+                {"role": "user", "content": message},
+                {"role": "assistant", "content": "⚠️ DeepSeek API 未配置，请在 .env 中设置 DEEPSEEK_API_KEY。"},
+            ],
+            "", "", _mm_timeline_html([]), None, None, None,
+            _empty_gallery_html, _empty_storyboard_html, _empty_completeness_html, {},
+        )
+        return
+
+    # Convert uploaded images to file paths
+    image_paths: list[str] = []
+    if images:
+        from config.settings import IMAGE_OUTPUT_DIR
+        IMAGE_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        for i, img in enumerate(images):
+            if img is None:
+                continue
+            if isinstance(img, str):
+                image_paths.append(img)
+            elif hasattr(img, "name"):
+                image_paths.append(img.name)
+            else:
+                import time as _time
+                path = str(IMAGE_OUTPUT_DIR / f"upload_{int(_time.time())}_{i}.png")
+                img.save(path)
+                image_paths.append(path)
+
+    user_turn = {"role": "user", "content": message.strip()}
+    history_with_user = history + [user_turn]
+
+    # State tracking for UI rendering
+    steps_timeline: list[dict[str, Any]] = []
+    active_agent: str | None = None
+    status_text = ""
+    sources_html = ""
+    audio_path = ""
+    image_gallery: list[str] = []
+    video_gallery: list[str] = []
+    # H* 新增状态
+    image_origins: list[dict[str, Any]] = []
+    storyboard_data: dict[str, Any] | None = None
+    completeness = {"text": 0.0, "image": 0.0, "script": 0.0}
+    relevant_images: list[str] = []
+    generated_images: list[str] = []
+
+    def _build_pending_sb() -> dict:
+        """把 storyboard_data + 关联上下文打包到 State 供按钮回调使用。"""
+        if not storyboard_data or not storyboard_data.get("shots"):
+            return {}
+        status = storyboard_data.get("status", "")
+        if status not in ("pending_user_confirm", "generated"):
+            return {}
+        sb_relevant_images = storyboard_data.get("relevant_images")
+        sb_generated_images = storyboard_data.get("generated_images")
+        return {
+            "question": message.strip(),
+            "storyboard": dict(storyboard_data),
+            "relevant_images": list(sb_relevant_images if isinstance(sb_relevant_images, list) else relevant_images),
+            "generated_images": list(sb_generated_images if isinstance(sb_generated_images, list) else generated_images),
+            "image_origins": list(image_origins or []),
+        }
+
+    # 开场：shimmer
+    yield (
+        history_with_user,
+        "",
+        _mm_status_html("loading", "启动多Agent协作…"),
+        _mm_timeline_html(steps_timeline, active_agent=None, loading=True),
+        None, None, None,
+        _mm_shimmer_media("image"),  # H4: 图片骨架
+        _empty_storyboard_html,
+        _empty_completeness_html,
+        _build_pending_sb(),
+    )
+
+    for event in chat_svc.chat_multi_agent(
+        message.strip(),
+        history,
+        images=image_paths if image_paths else None,
+        enable_tts=enable_tts,
+        enable_image_gen=enable_image_gen,
+        enable_video_gen=enable_video_gen,
+    ):
+        kind = event.get("event")
+        data = event.get("data", {})
+        # 合并本次事件带来的 H* 增量
+        _new_origins = data.get("image_origins")
+        if _new_origins:
+            image_origins = _new_origins
+        _new_story = data.get("storyboard")
+        if _new_story:
+            storyboard_data = _new_story
+        if data.get("completeness_text_score") is not None:
+            completeness["text"] = data["completeness_text_score"]
+        if data.get("completeness_image_score") is not None:
+            completeness["image"] = data["completeness_image_score"]
+        if data.get("completeness_script_score") is not None:
+            completeness["script"] = data["completeness_script_score"]
+
+        def _g_html(g_paths=None):
+            return _mm_gallery_with_badges_html(g_paths or image_gallery, image_origins or None)
+        def _s_html(story=None, loading_video=False):
+            sb = story or storyboard_data
+            if loading_video and sb and sb.get("shots"):
+                sb2 = dict(sb); sb2["status"] = "generating"; return _mm_storyboard_card_html(sb2)
+            return _mm_storyboard_card_html(sb)
+        def _c_html():
+            t, i, s = completeness.get("text"), completeness.get("image"), completeness.get("script")
+            return _mm_completeness_pills_html(t, i, s)
+
+        if kind == "empty":
+            yield (history, "", "", _mm_timeline_html([]), None, None, None,
+                   _empty_gallery_html, _empty_storyboard_html, _empty_completeness_html, _build_pending_sb())
+            return
+
+        if kind == "error":
+            msg = data.get("message", "错误")
+            yield (
+                history + [
+                    {"role": "user", "content": message},
+                    {"role": "assistant", "content": f"⚠️ {msg}"},
+                ],
+                "", "", _mm_timeline_html([]), None, None, None,
+                _empty_gallery_html, _empty_storyboard_html, _empty_completeness_html, _build_pending_sb(),
+            )
+            return
+
+        history_with_user = data.get("history", history_with_user)
+
+        if kind == "agent_step":
+            agent_id = data.get("agent", "")
+            action = data.get("action", "")
+            if action == "start":
+                active_agent = agent_id
+                agent_meta = _MM_AGENTS.get(agent_id, {})
+                icon = agent_meta.get("icon", "⚙️")
+                yield (
+                    history_with_user, sources_html,
+                    _mm_status_html("loading", f'{icon} {data.get("status", "")}工作中…'),
+                    _mm_timeline_html(steps_timeline, active_agent=active_agent, loading=True),
+                    image_gallery if image_gallery else None,
+                    video_gallery[0] if video_gallery else None,
+                    audio_path or None,
+                    _g_html(), _s_html(), _c_html(), _build_pending_sb(),
+                )
+            elif action == "done":
+                steps_timeline.append({
+                    "agent": agent_id,
+                    "name": agent_id,
+                    "icon": _MM_AGENTS.get(agent_id, {}).get("icon", "⚙️"),
+                    "duration": 0,
+                    "summary": data.get("message", ""),
+                })
+                active_agent = None
+                yield (
+                    history_with_user, sources_html,
+                    _mm_status_html("loading", status_text or "协作进行中…"),
+                    _mm_timeline_html(steps_timeline, active_agent=None, loading=True),
+                    image_gallery if image_gallery else None,
+                    video_gallery[0] if video_gallery else None,
+                    audio_path or None,
+                    _g_html(), _s_html(), _c_html(), _build_pending_sb(),
+                )
+
+        elif kind == "storyboard":
+            # 收到 storyboard 待确认事件 → 更新 pending_storyboard_state 上下文由 UI 层处理
+            storyboard_data = data.get("storyboard") or storyboard_data
+            _ta = data.get("text_answer") or ""
+            if _ta and len(history_with_user) > 0 and history_with_user[-1].get("role") == "user":
+                history_with_user = history_with_user + [{"role": "assistant", "content": _ta}]
+            yield (
+                history_with_user, sources_html,
+                _mm_status_html("loading", "🎬 视频分镜脚本已生成，等待人工确认…"),
+                _mm_timeline_html(steps_timeline, active_agent=active_agent, loading=True),
+                image_gallery if image_gallery else None,
+                video_gallery[0] if video_gallery else None,
+                audio_path or None,
+                _g_html(data.get("generated_images") or image_gallery),
+                _s_html(storyboard_data),  # 显示 pending UI
+                _c_html(), _build_pending_sb(),
+            )
+
+        elif kind == "status":
+            status_text = data.get("status", "")
+            gallery = data.get("image_gallery") or image_gallery
+            videos = data.get("video_gallery") or video_gallery
+            audio = data.get("audio_path") or audio_path
+            yield (
+                history_with_user, sources_html,
+                _mm_status_html("loading", status_text),
+                _mm_timeline_html(steps_timeline, active_agent=active_agent, loading=True),
+                gallery if gallery else None,
+                videos[0] if videos else None,
+                audio or None,
+                _g_html(gallery), _s_html(), _c_html(), _build_pending_sb(),
+            )
+
+        elif kind == "token":
+            image_gallery = data.get("image_gallery") or image_gallery
+            video_gallery = data.get("video_gallery") or video_gallery
+            audio_path = data.get("audio_path") or audio_path
+            partial_answer = data.get("partial_answer", "")
+            streaming_history = data.get("history", history_with_user)
+            yield (
+                streaming_history, sources_html,
+                _mm_status_html("loading", status_text or "生成中…"),
+                _mm_timeline_html(steps_timeline, active_agent=active_agent, loading=True),
+                image_gallery if image_gallery else None,
+                video_gallery[0] if video_gallery else None,
+                audio_path or None,
+                _g_html(), _s_html(), _c_html(), _build_pending_sb(),
+            )
+
+        elif kind == "image":
+            image_gallery = data.get("image_gallery") or image_gallery
+            audio_path = data.get("audio_path") or audio_path
+            partial_answer = data.get("partial_answer", "")
+            yield (
+                history_with_user + [{"role": "assistant", "content": partial_answer or "📷 图片已生成"}],
+                sources_html,
+                _mm_status_html("loading", "图片生成完成"),
+                _mm_timeline_html(steps_timeline, active_agent=active_agent, loading=True),
+                image_gallery,
+                video_gallery[0] if video_gallery else None,
+                audio_path or None,
+                _g_html(image_gallery), _s_html(), _c_html(), _build_pending_sb(),
+            )
+
+        elif kind == "video":
+            video_gallery = data.get("video_gallery") or video_gallery
+            image_gallery = data.get("image_gallery") or image_gallery
+            audio_path = data.get("audio_path") or audio_path
+            partial_answer = data.get("partial_answer", "")
+            yield (
+                history_with_user + [{"role": "assistant", "content": partial_answer or "🎬 视频已生成"}],
+                sources_html,
+                _mm_status_html("loading", "视频生成完成"),
+                _mm_timeline_html(steps_timeline, active_agent=active_agent, loading=True),
+                image_gallery if image_gallery else None,
+                video_gallery[0] if video_gallery else None,
+                audio_path or None,
+                _g_html(), _s_html(loading_video=True), _c_html(), _build_pending_sb(),
+            )
+
+        elif kind == "audio":
+            audio_path = data.get("audio_path", "") or audio_path
+            partial_answer = data.get("partial_answer", "")
+            image_gallery = data.get("image_gallery") or image_gallery
+            video_gallery = data.get("video_gallery") or video_gallery
+            yield (
+                history_with_user + [{"role": "assistant", "content": partial_answer}],
+                sources_html,
+                _mm_status_html("loading", "语音合成完成"),
+                _mm_timeline_html(steps_timeline, active_agent=active_agent, loading=True),
+                image_gallery if image_gallery else None,
+                video_gallery[0] if video_gallery else None,
+                audio_path,
+                _g_html(), _s_html(), _c_html(), _build_pending_sb(),
+            )
+
+        elif kind == "sources":
+            sources = data.get("sources", [])
+            sources_html = _mm_format_sources(sources)
+            yield (
+                history_with_user, sources_html,
+                _mm_status_html("loading", status_text or "检索完成…"),
+                _mm_timeline_html(steps_timeline, active_agent=active_agent, loading=True),
+                image_gallery if image_gallery else None,
+                video_gallery[0] if video_gallery else None,
+                audio_path or None,
+                _g_html(), _s_html(), _c_html(), _build_pending_sb(),
+            )
+
+        elif kind == "done":
+            result = data.get("result", {})
+            answer = data.get("answer") or result.get("answer", "")
+
+            if result.get("fallback_used"):
+                answer += "\n\n> ⚠️ 多Agent模式异常，已降级到单Agent模式"
+
+            # H3: 读取三维充分性评分（如果之前未通过事件拿到）
+            for k, state_k in [("text","completeness_text_score"),
+                               ("image","completeness_image_score"),
+                               ("script","completeness_script_score")]:
+                if completeness.get(k, 0) <= 0 and result.get(state_k):
+                    completeness[k] = float(result[state_k])
+            # H1: image_origins
+            if (not image_origins) and result.get("image_origins"):
+                image_origins = list(result["image_origins"])
+            # H2: storyboard 优先 data.storyboard > result.storyboard
+            if (not storyboard_data) and data.get("storyboard"):
+                storyboard_data = data["storyboard"]
+            if (not storyboard_data) and result.get("video_storyboard"):
+                storyboard_data = result["video_storyboard"]
+            # 如果脚本已 done 且有 final_video，保证 video_gallery 包含它
+            final_vid_from_sb = None
+            if isinstance(storyboard_data, dict) and storyboard_data.get("status") == "done" and storyboard_data.get("final_video"):
+                final_vid_from_sb = storyboard_data["final_video"]
+                if final_vid_from_sb and final_vid_from_sb not in (video_gallery or []):
+                    video_gallery = list(video_gallery or []) + [final_vid_from_sb]
+
+            result_steps = result.get("_steps_timeline", steps_timeline)
+            timeline_html = _mm_timeline_html(result_steps, active_agent=None, loading=False)
+
+            final_sources = result.get("sources", [])
+            if final_sources:
+                sources_html = _mm_format_sources(final_sources)
+
+            # Prefer already-merged galleries from ChatService (streaming + final combined)
+            svc_images = data.get("image_gallery")
+            svc_videos = data.get("video_gallery")
+            if svc_images is not None:
+                image_gallery = svc_images if isinstance(svc_images, list) else [svc_images]
+            else:
+                # Fallback to merging from final result manually
+                gen_images = result.get("images", [])
+                gen_charts = result.get("charts", [])
+                all_media = gen_images + gen_charts
+                if all_media:
+                    image_gallery = all_media
+            if svc_videos is not None:
+                video_gallery = svc_videos if isinstance(svc_videos, list) else [svc_videos]
+            else:
+                gen_videos = result.get("videos", [])
+                if gen_videos:
+                    video_gallery = gen_videos
+
+            final_audio = result.get("audio_path", "") or data.get("audio_path", "") or audio_path
+
+            stats_html = _mm_result_stats_html(result)
+            final_status = _mm_status_html("done", "多Agent协作完成")
+            if stats_html:
+                final_status = stats_html + final_status
+
+            final_history = history_with_user + [{"role": "assistant", "content": answer}]
+
+            yield (
+                final_history, sources_html, final_status, timeline_html,
+                image_gallery if image_gallery else None,
+                video_gallery[0] if video_gallery else None,
+                final_audio or None,
+                _g_html(image_gallery),
+                _s_html(storyboard_data),
+                _c_html(), _build_pending_sb(),
+            )
+
+    logger.info("Multi-agent chat completed")
+
+
+def _delete_all_documents() -> tuple:
+    logger.info("Deleting all documents via DocumentService")
+    result = doc_svc.delete_all()
     refreshed = _after_doc_change()
-    msg = f"已清空知识库，共删除 {deleted} 个片段。"
-    return (msg, *refreshed)
+    return (result.get("message", "已清空知识库"), *refreshed)
 
 
 def _strategy_label(strategy: str) -> str:
@@ -1171,41 +2126,29 @@ def search_knowledge(
         info, prev_upd, next_upd = _page_controls(1, 0)
         return empty, _format_sources_html([]), info, [], 1, prev_upd, next_upd, history_state, _format_history_html(history_state), ""
 
-    doc_ids = _doc_ids_for_category(
-        category,
-        selected_docs if selected_docs else None,
-        exclude_test=exclude_test,
-    )
+    logger.info("Searching knowledge via SearchService: %s", query[:50])
     start = time.time()
     try:
-        detail = retriever.retrieve_with_detail(
+        result = search_svc.search(
             query.strip(),
             top_k=int(top_k),
-            document_ids=doc_ids,
             strategy=strategy,
             rerank=rerank,
+            category=category,
+            selected_docs=selected_docs if selected_docs else None,
+            exclude_test=exclude_test,
         )
         elapsed = round(time.time() - start, 2)
-        chunks = detail["results"]
-        meta = detail["metadata"]
-        strategy_label = meta.get("strategy_label", strategy)
-        route_meta = meta.get("route") or {}
+
+        if result.get("error"):
+            raise RuntimeError(result.get("error"))
+
+        chunks = result.get("chunks", [])
+        strategy_label = _strategy_label(strategy)
+        route_meta = result.get("route_meta") or {}
         if route_meta:
             strategy_label += f' <span class="route-hint" title="{_escape_html(route_meta.get("reason", ""))}">({route_meta.get("confidence", 0):.0%})</span>'
-        rerank_meta = meta.get("rerank") or {}
-        if rerank and rerank_meta:
-            method_label = {
-                "embedding_reuse": "向量复用",
-                "hybrid": "混合加速",
-                "text_encode": "全文编码",
-            }.get(rerank_meta.get("method"), "精排")
-            rerank_label = (
-                f"已重排 · 候选 {rerank_meta.get('candidate_count', '?')} 条"
-                f" → Top {rerank_meta.get('returned_count', int(top_k))}"
-                f" · {method_label}"
-            )
-        else:
-            rerank_label = "未重排"
+        rerank_label = "已重排" if rerank else "未重排"
 
         history_entry = {
             "query": query.strip(),
@@ -1217,7 +2160,7 @@ def search_knowledge(
         new_history = [history_entry] + [h for h in history_state if h["query"] != query.strip()]
         new_history = new_history[:10]
 
-        result, sources, info, prev_upd, next_upd = _render_search_page(chunks, 1, query.strip())
+        search_result, sources, info, prev_upd, next_upd = _render_search_page(chunks, 1, query.strip())
         strategy_header = (
             f'<div class="search-strategy-bar">'
             f'<span>检索策略：<span class="badge">{strategy_label}</span></span>'
@@ -1225,9 +2168,10 @@ def search_knowledge(
             f'<span>耗时：{elapsed}s</span>'
             f'</div>'
         )
-        result = strategy_header + result
-        return result, sources, info, chunks, 1, prev_upd, next_upd, new_history, _format_history_html(new_history), query.strip()
+        search_result = strategy_header + search_result
+        return search_result, sources, info, chunks, 1, prev_upd, next_upd, new_history, _format_history_html(new_history), query.strip()
     except Exception as e:
+        logger.exception("Search failed: %s", e)
         empty = f'<div class="search-error">检索失败：{_escape_html(str(e))}</div>'
         info, prev_upd, next_upd = _page_controls(1, 0)
         return empty, _format_sources_html([]), info, [], 1, prev_upd, next_upd, history_state, _format_history_html(history_state), ""
@@ -1347,10 +2291,18 @@ def build_ui() -> gr.Blocks:
         # ========== Header ==========
         gr.HTML(
             '<div class="pro-header">'
-            '<div>'
+            '<div class="header-glow" aria-hidden="true"></div>'
+            '<div class="header-orb orb-1" aria-hidden="true"></div>'
+            '<div class="header-orb orb-2" aria-hidden="true"></div>'
+            '<div class="header-content">'
             '<div class="brand-tag">iFlytek Hardware RAG</div>'
             '<h1>硬件说明书智能体</h1>'
-            '<p>知识库优先，必要时联网补充。支持 ReAct、Plan-and-Solve、Reflection 三种智能体范式。</p>'
+            '<p>知识库优先，必要时联网补充。支持经典单Agent（ReAct / Plan-Solve / Reflection）与多模态多Agent协作（图文问答 · 语音播报）双模式。</p>'
+            '<div class="header-capabilities">'
+            '<span class="capability-tag"><i></i>语义检索</span>'
+            '<span class="capability-tag"><i></i>引用溯源</span>'
+            '<span class="capability-tag"><i></i>多Agent协作</span>'
+            '</div>'
             '</div>'
             f'<div class="pro-header-actions">{_ai_status_indicator(DeepSeekClient.is_configured())}</div>'
             '</div>'
@@ -1386,14 +2338,34 @@ def build_ui() -> gr.Blocks:
                             )
 
                     with gr.Column(scale=3, min_width=520, elem_classes=["panel-center"]):
+                        # Mode toggle: custom segmented control via hidden Radio + HTML
+                        agent_mode = gr.Radio(
+                            choices=[("single", "single"), ("multi", "multi")],
+                            value="single",
+                            show_label=False,
+                            visible=True,
+                            elem_id="agent-mode-radio",
+                            elem_classes=["agent-mode-hidden"],
+                        )
                         gr.HTML(
-                            '<div class="chat-header">'
-                            '<div class="chat-header-title">LangChain 硬件智能体</div>'
-                            '<div class="chat-header-sub">先检索说明书，不足时再联网；回答可溯源到引用片段</div>'
-                            '<div class="chat-capability-row">'
-                            '<span class="chat-capability">知识库检索</span>'
-                            '<span class="chat-capability">联网增强</span>'
-                            '<span class="chat-capability">引用溯源</span>'
+                            '<div class="mode-switch-wrap" id="mode-switch">'
+                            '<div class="mode-option active" data-mode="single" onclick="switchAgentMode(\'single\')">'
+                            '<span class="mode-icon">💬</span><span>经典模式</span>'
+                            '<span class="mode-badge">单 Agent</span></div>'
+                            '<div class="mode-option" data-mode="multi" onclick="switchAgentMode(\'multi\')">'
+                            '<span class="mode-icon">🎨</span><span>多模态</span>'
+                            '<span class="mode-badge">多 Agent</span></div>'
+                            '</div>'
+                        )
+                        # Dynamic header (changes based on mode)
+                        mm_header = gr.HTML(
+                            '<div class="agent-header-dynamic" id="agent-header">'
+                            '<div class="agent-title">LangChain 硬件智能体</div>'
+                            '<div class="agent-sub">先检索说明书，不足时再联网；回答可溯源到引用片段</div>'
+                            '<div class="capability-row">'
+                            '<span class="capability-pill text">📝 知识库检索</span>'
+                            '<span class="capability-pill web">🌐 联网增强</span>'
+                            '<span class="capability-pill text">📎 引用溯源</span>'
                             '</div>'
                             '</div>'
                         )
@@ -1406,6 +2378,22 @@ def build_ui() -> gr.Blocks:
                             show_label=False,
                         )
                         with gr.Column(elem_classes=["chat-composer"]):
+                            # Image upload card (visible only in multimodal mode)
+                            with gr.Column(visible=False, elem_classes=["mm-upload-card"]) as mm_image_upload:
+                                gr.HTML(
+                                    '<div class="upload-title">'
+                                    '<span>📷 上传图片（支持多选）</span>'
+                                    '</div>'
+                                )
+                                mm_image_files = gr.File(
+                                    label="",
+                                    file_count="multiple",
+                                    file_types=["image"],
+                                    type="filepath",
+                                    container=False,
+                                    elem_classes=["mm-file-input"],
+                                )
+                                gr.HTML('<div class="upload-hint">上传产品截图或实物照片，视觉专家将通过 OCR 识别图片内容辅助回答</div>')
                             with gr.Row(elem_classes=["chat-input-row"]):
                                 chat_input = gr.Textbox(
                                     placeholder="例如：Air3 如何连接 WiFi？讯飞耳机最新固件有什么更新？",
@@ -1432,41 +2420,124 @@ def build_ui() -> gr.Blocks:
                                 label="试试这些问题",
                             )
 
+                        # Multimodal output area (visible only in multi-agent mode)
+                        with gr.Column(visible=False, elem_classes=["mm-output-area"]) as mm_output_area:
+                            with gr.Tabs():
+                                with gr.TabItem("🖼 图片 / 图表"):
+                                    # H1: 优先用 HTML 渲染带来源角标的网格（保留原生Gallery作兜底）
+                                    mm_gallery_html = gr.HTML(
+                                        '<div class="mm-gallery-empty">🖼 暂无生成图片<br><span class="empty-hint">勾选「图片生成」并在提问中要求图文结合即可</span></div>',
+                                        elem_classes=["mm-gallery-html-wrap"],
+                                    )
+                                    with gr.Accordion("原始 Gallery（兜底视图）", open=False):
+                                        mm_gallery = gr.Gallery(
+                                            label="",
+                                            show_label=False,
+                                            columns=3,
+                                            height=220,
+                                            object_fit="contain",
+                                            elem_classes=["mm-output-card"],
+                                        )
+                                with gr.TabItem("🎬 视频脚本"):
+                                    # H2: 分镜预览卡片 + 操作按钮
+                                    mm_storyboard_panel = gr.HTML(
+                                        '<div class="mm-gallery-empty">🎬 暂无视频脚本<br><span class="empty-hint">提问中包含「演示/视频」且已生成图文回答时，将自动产出分镜脚本供确认</span></div>',
+                                    )
+                                    with gr.Row(elem_classes=["video-storyboard-actions"]):
+                                        mm_btn_confirm_video = gr.Button(
+                                            "✅ 确认并生成视频",
+                                            variant="primary",
+                                            size="sm",
+                                        )
+                                        mm_btn_skip_video = gr.Button(
+                                            "⏭ 跳过视频生成",
+                                            variant="secondary",
+                                            size="sm",
+                                        )
+                                with gr.TabItem("🎬 生成视频"):
+                                    mm_video = gr.Video(
+                                        label="",
+                                        show_label=False,
+                                        elem_classes=["mm-output-card"],
+                                    )
+                                with gr.TabItem("🔊 语音播报"):
+                                    mm_audio = gr.Audio(
+                                        label="",
+                                        show_label=False,
+                                        type="filepath",
+                                        elem_classes=["mm-output-card"],
+                                    )
+                        # 存储待确认的视频脚本上下文（供 Button 回调使用）
+                        mm_pending_storyboard_state = gr.State({})
+
                     with gr.Column(scale=1, min_width=250, elem_classes=["panel-right"]):
-                        gr.HTML(_section("智能体范式"))
-                        agent_paradigm = gr.Dropdown(
-                            choices=[
-                                ("智能路由（快速 RAG / Agent）", "auto"),
-                                ("ReAct（推理+行动）", "react"),
-                                ("Plan-and-Solve（先规划再执行）", "plan_solve"),
-                                ("Reflection（生成+反思优化）", "reflection"),
-                            ],
-                            value=AGENT_DEFAULT_PARADIGM
-                            if AGENT_DEFAULT_PARADIGM in ("auto", "react", "plan_solve", "reflection")
-                            else "auto",
-                            label="范式",
-                            container=True,
-                        )
-                        agent_enable_web = gr.Checkbox(
-                            label="启用联网搜索",
-                            value=AGENT_ENABLE_WEB,
-                        )
-                        with gr.Accordion("检索高级设置", open=False):
-                            agent_strategy = gr.Dropdown(
+                        # Classic settings (visible in single-agent mode)
+                        with gr.Column(elem_classes=["settings-card", "classic-only"]) as classic_settings:
+                            gr.HTML(_section("智能体范式"))
+                            agent_paradigm = gr.Dropdown(
                                 choices=[
-                                    ("自动路由", "auto"),
-                                    ("标准向量检索", "standard"),
-                                    ("假设性文档", "hyde"),
-                                    ("查询重写", "rewrite"),
-                                    ("多查询扩展", "multi_query"),
+                                    ("智能路由（快速 RAG / Agent）", "auto"),
+                                    ("ReAct（推理+行动）", "react"),
+                                    ("Plan-and-Solve（先规划再执行）", "plan_solve"),
+                                    ("Reflection（生成+反思优化）", "reflection"),
                                 ],
-                                value=AGENT_CHAT_STRATEGY
-                                if AGENT_CHAT_STRATEGY in ("auto", "standard", "hyde", "rewrite", "multi_query")
-                                else "standard",
-                                label="检索策略",
+                                value=AGENT_DEFAULT_PARADIGM
+                                if AGENT_DEFAULT_PARADIGM in ("auto", "react", "plan_solve", "reflection")
+                                else "auto",
+                                label="范式",
+                                container=True,
                             )
-                            agent_top_k = gr.Slider(1, 10, value=AGENT_CHAT_TOP_K, step=1, label="返回条数")
-                            agent_rerank = gr.Checkbox(label="启用重排", value=False)
+                            agent_enable_web = gr.Checkbox(
+                                label="启用联网搜索",
+                                value=AGENT_ENABLE_WEB,
+                            )
+                            with gr.Accordion("检索高级设置", open=False):
+                                agent_strategy = gr.Dropdown(
+                                    choices=[
+                                        ("自动路由", "auto"),
+                                        ("标准向量检索", "standard"),
+                                        ("假设性文档", "hyde"),
+                                        ("查询重写", "rewrite"),
+                                        ("多查询扩展", "multi_query"),
+                                    ],
+                                    value=AGENT_CHAT_STRATEGY
+                                    if AGENT_CHAT_STRATEGY in ("auto", "standard", "hyde", "rewrite", "multi_query")
+                                    else "standard",
+                                    label="检索策略",
+                                )
+                                agent_top_k = gr.Slider(1, 10, value=AGENT_CHAT_TOP_K, step=1, label="返回条数")
+                                agent_rerank = gr.Checkbox(label="启用重排", value=False)
+                        # Multimodal settings (visible in multi-agent mode)
+                        with gr.Column(visible=False, elem_classes=["settings-card", "mm-only"]) as mm_features:
+                            gr.HTML(_section("多模态功能"))
+                            mm_enable_tts = gr.Checkbox(
+                                label="🔊 语音播报 · Qwen3-TTS",
+                                value=True,
+                                elem_classes=["mm-toggle"],
+                            )
+                            mm_enable_image_gen = gr.Checkbox(
+                                label="📷 图片生成 · Z-Image",
+                                value=True,
+                                elem_classes=["mm-toggle"],
+                            )
+                            mm_enable_video_gen = gr.Checkbox(
+                                label="🎬 视频生成 · 通义万相",
+                                value=True,
+                                elem_classes=["mm-toggle"],
+                            )
+                            # H3: 三维充分性评分徽章（方案C1）
+                            gr.HTML(_section("资料充分性评估"))
+                            mm_completeness_panel = gr.HTML(
+                                '<div class="mm-completeness-bar"></div>',
+                            )
+                            gr.HTML(_section("Agent 协作状态"))
+                            mm_agent_status = gr.HTML(
+                                '<div class="agent-orb"><span class="orb-dot idle"></span>'
+                                '<span>等待任务…</span></div>'
+                            )
+                            # 给右侧 panel 也放一个执行轨迹时间线
+                            gr.HTML(_section("执行轨迹时间线"))
+                            # (实际时间线使用 agent_trace_panel，此处保留占位以统一布局)
                         gr.HTML(_section("引用片段"))
                         chat_sources_panel = gr.HTML(
                             _format_chat_sources_html([]),
@@ -1760,15 +2831,69 @@ def build_ui() -> gr.Blocks:
             agent_exclude_test,
             agent_paradigm,
             agent_enable_web,
+            agent_mode,
+            mm_image_files,
+            mm_enable_tts,
+            mm_enable_image_gen,
+            mm_enable_video_gen,
         ]
-        chat_outputs = [chatbot, chat_sources_panel, chat_status, agent_trace_panel]
+        # H* 扩展：chat_outputs 从 7 → 11（追加 gallery_html / storyboard_panel / completeness_panel / pending_storyboard_state）
+        chat_outputs = [
+            chatbot,                # 0
+            chat_sources_panel,     # 1
+            chat_status,            # 2  (含 agent orb status)
+            agent_trace_panel,      # 3  (timeline trace)
+            mm_gallery,             # 4  原生 Gallery（兜底）
+            mm_video,               # 5  Video 组件
+            mm_audio,               # 6  Audio 组件
+            mm_gallery_html,        # 7  H1: 带来源角标的 HTML Grid
+            mm_storyboard_panel,    # 8  H2: 分镜脚本预览卡片
+            mm_completeness_panel,  # 9  H3: 三维充分性徽章
+            mm_pending_storyboard_state,  # 10 State：存储待确认脚本上下文
+        ]
+        # 默认空值（给 single-agent / clear 场景 pad）
+        _DEF_GALLERY_HTML = _mm_gallery_with_badges_html(None, None)
+        _DEF_STORYBOARD_HTML = _mm_storyboard_card_html(None)
+        _DEF_COMPLETENESS_HTML = _mm_completeness_pills_html(None, None, None)
+        _DEF_PENDING_SB: dict = {}
 
-        def _submit_chat(msg, hist, cat, strat, tk, rr, docs, ex_test, paradigm, enable_web):
-            for i, batch in enumerate(
-                chat_with_assistant(msg, hist, cat, strat, tk, rr, docs, ex_test, paradigm, enable_web)
-            ):
-                inp = "" if i == 0 else gr.update()
-                yield (*batch, inp)
+        def _submit_chat(
+            msg, hist, cat, strat, tk, rr, docs, ex_test,
+            paradigm, enable_web, mode, images, en_tts, en_img, en_video,
+        ):
+            if mode == "multi":
+                # Multi-agent multimodal path（chat_multiagent batch = 11-tuple = chat_outputs 11 项）
+                pending_ctx: dict = _DEF_PENDING_SB
+                last_storyboard: dict | None = None
+                last_relevant: list = []
+                last_gen_imgs: list = []
+                last_question = msg
+                for i, batch in enumerate(
+                    chat_multiagent(msg, hist, images, en_tts, en_img, en_video)
+                ):
+                    # 同步 pending_ctx（由 chat_multiagent 的第 11 项 pending_sb_state 驱动）
+                    if len(batch) >= 11 and isinstance(batch[10], dict):
+                        if batch[10]:
+                            pending_ctx = batch[10]
+                    # 11 (chat_outputs) + 1 (chat_input 清空) = 12，严格匹配 outputs 长度
+                    if len(batch) >= 11:
+                        inp = "" if i == 0 else gr.update()
+                        yield (*batch, inp)
+                    else:
+                        inp = "" if i == 0 else gr.update()
+                        # 兼容旧短 batch：pad 到 11 + inp = 12
+                        yield (*batch, _DEF_GALLERY_HTML, _DEF_STORYBOARD_HTML,
+                               _DEF_COMPLETENESS_HTML, pending_ctx or _DEF_PENDING_SB, inp)
+            else:
+                # Single-agent path (pad 7 → 11)
+                for i, batch in enumerate(
+                    chat_with_assistant(msg, hist, cat, strat, tk, rr, docs, ex_test, paradigm, enable_web)
+                ):
+                    # batch = (chatbot, sources, status, trace) → pad 到 11 + chat_input
+                    inp = "" if i == 0 else gr.update()
+                    yield (*batch, None, None, None,
+                           _DEF_GALLERY_HTML, _DEF_STORYBOARD_HTML,
+                           _DEF_COMPLETENESS_HTML, _DEF_PENDING_SB, inp)
 
         chat_send_btn.click(
             _submit_chat,
@@ -1780,7 +2905,280 @@ def build_ui() -> gr.Blocks:
             inputs=chat_inputs,
             outputs=[*chat_outputs, chat_input],
         )
-        chat_clear_btn.click(clear_chat_session, outputs=chat_outputs)
+
+        def _clear_chat_all():
+            result = clear_chat_session()
+            # result = (chatbot, sources, status, trace) → 扩展到 11
+            return (*result, None, None, None,
+                    _DEF_GALLERY_HTML, _DEF_STORYBOARD_HTML,
+                    _DEF_COMPLETENESS_HTML, _DEF_PENDING_SB)
+
+        chat_clear_btn.click(_clear_chat_all, outputs=chat_outputs)
+
+        # ============ H2: 视频脚本 确认 / 跳过 按钮回调 ============
+        def _handle_confirm_video(
+            pending_state: dict,
+            hist_chatbot: list,  # 即 chatbot 的 value（历史记录）
+            sources_html: str,
+            status_html: str,
+            trace_html: str,
+            gallery_val,
+            video_val,
+            audio_val,
+            gallery_html_val: str,
+            storyboard_html_val: str,
+            completeness_html_val: str,
+        ):
+            """用户点击「确认并生成视频」：走轻量 confirm_and_generate_video 流式生成。
+
+            Inputs: 全部是当前 UI 各组件的值（由 click 传入）
+            Outputs: 11 outputs + chat_input（共12），与 _submit_chat 一致
+            """
+            # pending_state 为空的话尝试通过 storyboard 重新触发全流程也没意义，提示即可
+            if not pending_state or not pending_state.get("storyboard"):
+                sb_fallback = {"shots": [], "status": "error", "error": "未找到待确认的视频脚本，请重新发起提问（并确保问题中含有「演示」或「视频」关键词）。"}
+                new_story_html = _mm_storyboard_card_html(sb_fallback)
+                yield (hist_chatbot, sources_html, status_html, trace_html,
+                       gallery_val, video_val, audio_val,
+                       gallery_html_val or _DEF_GALLERY_HTML,
+                       new_story_html,
+                       completeness_html_val or _DEF_COMPLETENESS_HTML,
+                       _DEF_PENDING_SB,
+                       gr.update())
+                return
+
+            question = str(pending_state.get("question") or "")
+            storyboard = dict(pending_state["storyboard"])
+            relevant_images = list(pending_state.get("relevant_images") or [])
+            generated_images = list(pending_state.get("generated_images") or [])
+            # 强制把 status 设置为 confirmed，让 content_agent 生成
+            storyboard["status"] = "confirmed"
+
+            # 开场：generating shimmer
+            sb_generating = dict(storyboard); sb_generating["status"] = "generating"
+            yield (
+                hist_chatbot, sources_html,
+                _mm_status_html("loading", "🎬 视频合成中（通过分镜逐镜生成）…"),
+                trace_html,
+                gallery_val, video_val, audio_val,
+                gallery_html_val or _mm_gallery_with_badges_html(
+                    ([g["name"] if hasattr(g, "name") else g for g in (gallery_val or [])] if isinstance(gallery_val, list) else None) or None,
+                    pending_state.get("image_origins"),
+                ),
+                _mm_storyboard_card_html(sb_generating),
+                completeness_html_val or _DEF_COMPLETENESS_HTML,
+                _DEF_PENDING_SB,  # 清空 pending 防止重复点击
+                gr.update(),
+            )
+            video_paths_collected: list[str] = []
+            last_audio = audio_val
+            final_error = ""
+            try:
+                for ev in chat_svc.confirm_video_and_generate(
+                    question,
+                    storyboard,
+                    relevant_images=relevant_images,
+                    generated_images=generated_images,
+                ):
+                    k = ev.get("event")
+                    d = ev.get("data", {})
+                    if k == "status":
+                        yield (
+                            hist_chatbot, sources_html,
+                            _mm_status_html("loading", d.get("status") or "视频合成中…"),
+                            trace_html,
+                            gallery_val,
+                            (video_paths_collected[-1] if video_paths_collected else video_val),
+                            d.get("audio_path") or last_audio,
+                            gallery_html_val or _DEF_GALLERY_HTML,
+                            _mm_storyboard_card_html(sb_generating),
+                            completeness_html_val or _DEF_COMPLETENESS_HTML,
+                            _DEF_PENDING_SB,
+                            gr.update(),
+                        )
+                    elif k == "video":
+                        vp = d.get("video_path") or d.get("path")
+                        if vp:
+                            video_paths_collected.append(vp)
+                        sb_done = dict(sb_generating)
+                        if vp:
+                            sb_done["status"] = "done"
+                            sb_done["final_video"] = vp
+                        yield (
+                            hist_chatbot, sources_html,
+                            _mm_status_html("loading", "🎬 单镜视频已合成，继续处理…"),
+                            trace_html,
+                            gallery_val, vp or video_val,
+                            d.get("audio_path") or last_audio,
+                            gallery_html_val or _DEF_GALLERY_HTML,
+                            _mm_storyboard_card_html(sb_done),
+                            completeness_html_val or _DEF_COMPLETENESS_HTML,
+                            _DEF_PENDING_SB,
+                            gr.update(),
+                        )
+                    elif k == "audio":
+                        last_audio = d.get("audio_path") or last_audio
+                    elif k == "error":
+                        final_error = str(d.get("message") or d.get("error") or "未知错误")
+                    elif k == "done":
+                        res = d.get("result") or d
+                        final_vp = res.get("video_path") or res.get("path")
+                        if final_vp and final_vp not in video_paths_collected:
+                            video_paths_collected.append(final_vp)
+                        final_sb = dict(storyboard)
+                        if not final_error and final_vp:
+                            final_sb["status"] = "done"
+                            final_sb["final_video"] = final_vp
+                        elif final_error:
+                            final_sb["status"] = "error"
+                            final_sb["error"] = final_error
+                        else:
+                            final_sb["status"] = "failed"
+                            final_sb["error"] = res.get("error") or "未生成视频文件"
+                        final_video_show = (final_vp or (video_paths_collected[-1] if video_paths_collected else video_val))
+                        yield (
+                            hist_chatbot, sources_html,
+                            _mm_status_html("done" if final_sb.get("status") == "done" else "loading",
+                                            "✔ 视频生成完成" if final_sb.get("status") == "done" else
+                                            "❌ 视频生成失败：" + str(final_sb.get("error", "未知原因"))[:32]),
+                            trace_html,
+                            gallery_val, final_video_show,
+                            res.get("audio_path") or last_audio or audio_val,
+                            gallery_html_val or _DEF_GALLERY_HTML,
+                            _mm_storyboard_card_html(final_sb),
+                            completeness_html_val or _DEF_COMPLETENESS_HTML,
+                            _DEF_PENDING_SB,
+                            gr.update(),
+                        )
+                        return
+            except Exception as _e:
+                logger.exception("confirm_and_generate 回调异常")
+                sb_err = dict(storyboard)
+                sb_err["status"] = "error"
+                sb_err["error"] = str(_e)
+                yield (
+                    hist_chatbot, sources_html,
+                    _mm_status_html("loading", f"⚠️ 视频生成异常：{str(_e)[:40]}"),
+                    trace_html,
+                    gallery_val, video_val, audio_val,
+                    gallery_html_val or _DEF_GALLERY_HTML,
+                    _mm_storyboard_card_html(sb_err),
+                    completeness_html_val or _DEF_COMPLETENESS_HTML,
+                    _DEF_PENDING_SB,
+                    gr.update(),
+                )
+                return
+
+        def _handle_skip_video(
+            pending_state: dict,
+            hist: list,
+            sources_html: str,
+            status_html: str,
+            trace_html: str,
+            gallery_val,
+            video_val,
+            audio_val,
+            gallery_html_val: str,
+            storyboard_html_val: str,
+            completeness_html_val: str,
+        ):
+            """用户点击「跳过视频生成」：更新 storyboard 状态为 user_skipped，清空 pending。"""
+            sb_skip: dict = {"shots": [], "status": "user_skipped"}
+            if pending_state and pending_state.get("storyboard"):
+                sb_skip = dict(pending_state["storyboard"])
+                sb_skip["status"] = "user_skipped"
+            return (
+                hist, sources_html,
+                _mm_status_html("done", "⏭ 已跳过视频生成"),
+                trace_html,
+                gallery_val, video_val, audio_val,
+                gallery_html_val or _DEF_GALLERY_HTML,
+                _mm_storyboard_card_html(sb_skip),
+                completeness_html_val or _DEF_COMPLETENESS_HTML,
+                _DEF_PENDING_SB,  # 清空 pending
+                gr.update(),
+            )
+
+        # 把当前所有 UI 槽位传入回调，保证流式更新时能把所有值原样回显（除了被修改的字段）
+        _confirm_inputs = [
+            mm_pending_storyboard_state,
+            chatbot,
+            chat_sources_panel,
+            chat_status,
+            agent_trace_panel,
+            mm_gallery,
+            mm_video,
+            mm_audio,
+            mm_gallery_html,
+            mm_storyboard_panel,
+            mm_completeness_panel,
+        ]
+        _confirm_outputs = [*chat_outputs, chat_input]
+        mm_btn_confirm_video.click(
+            _handle_confirm_video,
+            inputs=_confirm_inputs,
+            outputs=_confirm_outputs,
+        )
+        mm_btn_skip_video.click(
+            _handle_skip_video,
+            inputs=_confirm_inputs,
+            outputs=_confirm_outputs,
+        )
+
+        # ============ 同步 pending_storyboard_state： ============
+        # 通过一个单独的 change 监听，当 storyboard_panel 的 HTML 内容包含 "待人工确认" 时，
+        # 在后端把最近一次 storyboard 注入 State。考虑到 Gradio 的事件机制较繁琐，
+        # 我们采用更简单做法：在 chat_multiagent 的 done 事件里把 storyboard 上下文
+        # 直接放进 yield 的第 10 个输出（已在 chat_multiagent 中实现的 pending_storyboard_state）。
+        # 下面补一个 chat_multiagent 里把 storyboard_data 同步到 state 的小 wrapper：
+        # （为保持生成器干净，由 _submit_chat 外层完成；此处为冗余保证 no-op）
+
+        # Mode toggle: show/hide components based on mode
+        _header_single = (
+            '<div class="agent-header-dynamic">'
+            '<div class="agent-title">LangChain 硬件智能体</div>'
+            '<div class="agent-sub">先检索说明书，不足时再联网；回答可溯源到引用片段</div>'
+            '<div class="capability-row">'
+            '<span class="capability-pill text">📝 知识库检索</span>'
+            '<span class="capability-pill web">🌐 联网增强</span>'
+            '<span class="capability-pill text">📎 引用溯源</span>'
+            '</div></div>'
+        )
+        _header_multi = (
+            '<div class="agent-header-dynamic">'
+            '<div class="agent-title">多模态多Agent协作系统</div>'
+            '<div class="agent-sub">5个专家Agent协作 · 图文问答 · 视频演示 · 语音播报</div>'
+            '<div class="capability-row">'
+            '<span class="capability-pill text">📝 文本问答</span>'
+            '<span class="capability-pill image">🖼 图文结合</span>'
+            '<span class="capability-pill video">🎬 视频演示</span>'
+            '<span class="capability-pill audio">🔊 语音播报</span>'
+            '<span class="capability-pill chart">📊 图表生成</span>'
+            '</div></div>'
+        )
+
+        def _toggle_mode(mode):
+            if mode == "multi":
+                return (
+                    gr.update(visible=False),   # classic_settings
+                    gr.update(visible=True),    # mm_features
+                    gr.update(visible=True),    # mm_image_upload (card)
+                    gr.update(visible=True),    # mm_output_area
+                    gr.update(value=_header_multi),  # mm_header
+                )
+            return (
+                gr.update(visible=True),
+                gr.update(visible=False),
+                gr.update(visible=False),
+                gr.update(visible=False),
+                gr.update(value=_header_single),
+            )
+
+        agent_mode.change(
+            _toggle_mode,
+            inputs=[agent_mode],
+            outputs=[classic_settings, mm_features, mm_image_upload, mm_output_area, mm_header],
+        )
 
     return demo
 

@@ -9,8 +9,9 @@ from datetime import datetime
 from typing import Any
 
 from config.settings import AGENT_CHAT_MAX_TOKENS, AGENT_HYBRID_WEB_ENABLED
+from src.assistant.constants import PARADIGM_LABELS
 from src.assistant.langchain_llm import get_chat_llm
-from src.assistant.paradigms import PARADIGM_LABELS, run_paradigm
+from src.assistant.paradigms import run_paradigm
 from src.assistant.router import needs_web_search, should_supplement_with_web, should_use_fast_rag
 from src.assistant.tools import build_hardware_tools
 from src.llm.deepseek_client import DeepSeekClient

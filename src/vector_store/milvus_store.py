@@ -206,7 +206,12 @@ class MilvusStore:
         document_ids: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Search for similar chunks by query vector."""
-        client = self._ensure_loaded()
+        client = self.connect()
+        if not client.has_collection(self.collection_name):
+            logger.warning("Collection '%s' does not exist, returning empty results", self.collection_name)
+            return []
+
+        self._ensure_loaded()
         fields = output_fields or ["content", "source", "heading_path", "document_id", "chunk_index"]
 
         filter_expr = None
