@@ -35,7 +35,8 @@ python -m venv venv
 venv\Scripts\activate          # Windows
 pip install -r requirements.txt
 copy .env.example .env         # 填入 MINERU / DEEPSEEK / MySQL 等
-python app.py                  # 或 start_ui.bat
+start_all.bat                  # 一键启动（自检 + Milvus Lite + Web UI）
+# 或 python app.py / start_ui.bat
 ```
 
 浏览器访问：**http://localhost:7860**
@@ -87,11 +88,46 @@ python chat.py
 | `AGENT_WEB_SEARCH_TIMEOUT` | 8 | 联网超时（秒） |
 | `AGENT_KB_SUFFICIENT_THRESHOLD` | 0.40 | KB 足够判定阈值 |
 
+## 一键启动
+
+### 本地开发（Milvus Lite，无需 Docker）
+
+| 脚本 | 说明 |
+|------|------|
+| `start_all.bat` | 检查 `.env` → 自检 → 启动 Gradio（推荐） |
+| `stop_all.bat` | 停止占用 7860 端口的进程（解决 Milvus Lite 锁） |
+| `start_ui.bat` | 直接 `python app.py`（无自检） |
+
+首次运行会从 `.env.example` 复制 `.env`，请填写 `DEEPSEEK_API_KEY` 等密钥。
+
+MySQL 可选：运行 `python setup_mysql.py --password "你的密码"` 初始化原数据持久化。
+
+### Docker 全栈（App + MySQL + Milvus）
+
+```bash
+copy .env.docker.example .env   # 填写密钥，MYSQL_PASSWORD 与 MYSQL_ROOT_PASSWORD 保持一致
+deploy\deploy.bat               # Windows
+# 或 bash deploy/deploy.sh      # Linux/macOS
+# 或 docker compose up -d --build
+```
+
+| 服务 | 端口 | 说明 |
+|------|------|------|
+| Gradio Web UI | 7860 | 前端 + 后端 + 智能体 |
+| MySQL | 3306 | 文档元数据 |
+| Milvus | 19530 | 向量库（独立服务，非 Lite） |
+
+停止：`docker compose down`
+
 ## 项目结构
 
 ```
 sxxm/
 ├── app.py                    # Gradio Web UI
+├── start_all.bat             # 本地一键启动
+├── stop_all.bat              # 停止本地服务
+├── docker-compose.yml        # Docker 全栈编排
+├── setup_mysql.sql           # MySQL 初始化（Docker / 手动）
 ├── build_knowledge_base.py   # CLI 入库/检索
 ├── config/settings.py        # 统一配置
 ├── src/

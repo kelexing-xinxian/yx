@@ -1375,11 +1375,12 @@ def _mm_format_sources(sources: list[dict]) -> str:
         if score and isinstance(score, (int, float)):
             pct = min(100, int(score * 100))
             score_bar = f'<div class="mm-score-bar"><div class="mm-score-fill" style="width:{pct}%"></div></div>'
+        heading_html = f'<span class="mm-source-heading">{heading}</span>' if heading else ""
         parts.append(
             f'<div class="mm-source-item">'
             f'<div class="mm-source-head">'
             f'<span class="mm-source-type">{type_label}</span>'
-            f'{f"<span class=\"mm-source-heading\">{heading}</span>" if heading else ""}'
+            f'{heading_html}'
             f'</div>'
             f'<div class="mm-source-content">{content}</div>'
             f'{score_bar}'

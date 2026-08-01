@@ -67,8 +67,10 @@ MILVUS_COLLECTION = _env_str("MILVUS_COLLECTION", "rag_knowledge_base")
 MILVUS_LITE_PATH = _env_path("MILVUS_LITE_PATH", BASE_DIR / "data" / "milvus.db")
 MILVUS_INDEX_TYPE = _env_str("MILVUS_INDEX_TYPE", "IVF_FLAT")  # FLAT | IVF_FLAT | HNSW
 MILVUS_METRIC_TYPE = _env_str("MILVUS_METRIC_TYPE", "COSINE")
+# Lite when explicitly enabled, or when no valid remote URI is configured.
+# Standalone Milvus (Docker) does not require MILVUS_TOKEN.
 USE_MILVUS_LITE = _env_bool("USE_MILVUS_LITE", False) or (
-    not MILVUS_URI or "xxx" in MILVUS_URI or MILVUS_TOKEN in ("", "your_zilliz_token")
+    not MILVUS_URI or "xxx" in MILVUS_URI
 )
 
 # Chunking

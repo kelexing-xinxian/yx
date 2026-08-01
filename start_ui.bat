@@ -1,10 +1,3 @@
 @echo off
-chcp 65001 >nul
-cd /d "%~dp0"
-set PYTHONIOENCODING=utf-8
-echo ========================================
-echo   硬件说明书 RAG 知识库 - Web 界面
-echo ========================================
-echo.
-python app.py
-pause
+REM 快捷入口 — 完整一键启动请使用 start_all.bat
+call "%~dp0start_all.bat"

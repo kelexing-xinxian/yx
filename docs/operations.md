@@ -1,6 +1,35 @@
 # Operations Guide
 
-This project now includes a lightweight doctor command for setup checks.
+## One-Click Startup
+
+### Local (Windows, Milvus Lite)
+
+```bat
+start_all.bat
+```
+
+Runs: `.env` check → data dirs → `project_doctor.py` → `python app.py`
+
+Stop stale processes (Milvus Lite lock):
+
+```bat
+stop_all.bat
+```
+
+### Docker Full Stack
+
+```bash
+cp .env.docker.example .env   # fill secrets; MYSQL_PASSWORD = MYSQL_ROOT_PASSWORD
+docker compose up -d --build
+# Windows: deploy\deploy.bat
+# Linux:   bash deploy/deploy.sh
+```
+
+Services started: **app** (7860), **mysql** (3306), **milvus** + etcd + minio (19530).
+
+Compose sets `USE_MILVUS_LITE=false` and `MILVUS_URI=http://milvus:19530` for the app container.
+
+First boot may take 1–3 minutes while BGE weights download inside the app container.
 
 ## Project Doctor
 

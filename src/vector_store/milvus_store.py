@@ -54,9 +54,9 @@ class MilvusStore:
             logger.info("Using Milvus Lite at %s", db_path)
         else:
             self._connect_uri = uri or MILVUS_URI
-            self._connect_token = token or MILVUS_TOKEN
-            if not self._connect_uri or not self._connect_token:
-                raise ValueError("MILVUS_URI and MILVUS_TOKEN must be set in .env")
+            self._connect_token = token or MILVUS_TOKEN or None
+            if not self._connect_uri:
+                raise ValueError("MILVUS_URI must be set when USE_MILVUS_LITE=false")
 
     def _with_retry(self, func, *args, **kwargs):
         """Execute an operation with retry on connection errors."""

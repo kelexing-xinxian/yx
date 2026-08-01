@@ -281,11 +281,12 @@ def _format_sources_html(sources: list[dict]) -> str:
         content = src.get("content", src.get("heading", ""))[:200]
         score = src.get("score", 0)
 
+        score_html = f' <span style="color:#94a3b8;">({score:.2f})</span>' if score else ""
         parts.append(
             f'<div style="margin-bottom:6px;padding:6px 8px;background:white;border-radius:4px;font-size:12px;">'
             f'<span style="color:#3b82f6;font-weight:600;">[{i}] {type_label}</span> '
             f'<span style="color:#475569;">{content}</span>'
-            f'{f" <span style=\"color:#94a3b8;\">({score:.2f})</span>" if score else ""}'
+            f'{score_html}'
             f'</div>'
         )
 

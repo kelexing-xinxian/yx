@@ -2,41 +2,47 @@
 # Enterprise deployment script for Hardware Manual RAG Agent
 set -euo pipefail
 
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
 echo "=== Hardware Manual RAG Agent Deployment ==="
 
-# Check prerequisites
 command -v docker >/dev/null 2>&1 || { echo "Error: Docker not installed"; exit 1; }
-command -v docker-compose >/dev/null 2>&1 || command -v docker compose >/dev/null 2>&1 || { echo "Error: Docker Compose not installed"; exit 1; }
+docker compose version >/dev/null 2>&1 || { echo "Error: docker compose not available"; exit 1; }
 
-# Load environment variables
-if [ -f .env.production ]; then
-    echo "Loading production configuration..."
-    export $(grep -v '^#' .env.production | xargs)
+if [ -f .env.production ] && [ ! -f .env ]; then
+    echo "Copying .env.production -> .env"
+    cp .env.production .env
+elif [ -f .env.docker.example ] && [ ! -f .env ]; then
+    echo "Copying .env.docker.example -> .env (please edit secrets before production use)"
+    cp .env.docker.example .env
 fi
 
-# Build and start services
+if [ ! -f .env ]; then
+    echo "Error: missing .env — copy .env.docker.example and fill in API keys"
+    exit 1
+fi
+
 echo "Building Docker image..."
-docker-compose build --no-cache
+docker compose build
 
-echo "Starting services..."
-docker-compose up -d
+echo "Starting full stack (MySQL + Milvus + App)..."
+docker compose up -d
 
-# Wait for application to be ready
-echo "Waiting for application to start..."
-sleep 10
+echo "Waiting for services to become ready..."
+sleep 20
 
-# Check health
 echo "Checking application health..."
-HEALTH=$(docker-compose exec app python -c "
+docker compose exec -T app python -c "
 import sys
 sys.path.insert(0, '/app')
 from src.api.health import get_health_response
 import json
 print(json.dumps(get_health_response(), indent=2, ensure_ascii=False))
-")
-echo "$HEALTH"
+" || echo "Health check pending — first boot may take 1-3 min for BGE model download."
 
 echo ""
 echo "=== Deployment Complete ==="
 echo "Application URL: http://localhost:${GRADIO_PORT:-7860}"
-echo "Monitor: docker-compose logs -f app"
+echo "Logs: docker compose logs -f app"
+echo "Stop: docker compose down"
